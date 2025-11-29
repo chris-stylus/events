@@ -1,0 +1,1603 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Smart QR Event Wallet</title>
+    <!-- 1. Tailwind CSS --><script src="https://cdn.tailwindcss.com"></script>
+    <!-- 2. QR Code Generation Library --><script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
+    <!-- 3. QR Code Scanning Library --><script src="https://unpkg.com/html5-qrcode@2.0.9/dist/html5-qrcode.min.js"></script>
+    <!-- 4. jsPDF Library --><script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
+    <!-- 5. html2canvas Library --><script src="https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js"></script>
+    <!-- 6. Firebase SDKs --><script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import {
+            getAuth,
+            signInAnonymously,
+            signInWithCustomToken,
+            onAuthStateChanged,
+            setPersistence,
+            inMemoryPersistence
+        } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import {
+            getFirestore,
+            doc,
+            getDoc,
+            setDoc,
+            updateDoc,
+            deleteDoc,
+            onSnapshot,
+            collection,
+            query,
+            where,
+            addDoc,
+            getDocs,
+            serverTimestamp,
+            increment,
+            arrayUnion,
+            arrayRemove,
+            runTransaction,
+            setLogLevel
+        } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+        import { getAnalytics } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-analytics.js";
+
+        // --- GLOBAL STATE ---
+        let db, auth, analytics;
+        let html5QrCode; // Main scanner
+        let stallQrScanner; // Stall's payment scanner
+        let adminRechargeQrScanner; // Admin's recharge scanner
+        let currentUnsubscribes = []; // To detach listeners on logout
+        let appState = {
+            currentUser: null, // { id, name, role ('admin', 'sub_admin', 'student', 'stall'), balance, class, menu }
+            currentView: 'home',
+            rechargeAmount: 0, 
+            scannedStudentId: null,
+            scannedStudentName: null,
+            stallCart: {}, 
+            allTransactionsForExport: [],
+            allStallMenus: {}, 
+            currentClassStudentList: [], 
+            eventInfo: "Welcome to the event! Details will be posted here.",
+            votingConfig: [], 
+            allStallsForExport: [],
+            globalConfig: {
+                schoolName: 'Udaya Public School',
+                schoolAddress: 'Mahadev Jharkhandi, Kunraghat, Gorakhpur',
+                eventName: 'ANNUAL FEST 2025-26',
+                eventDate: '1-FEB-2026',
+                adminAccounts: [] // [{username, password, role}]
+            }
+        };
+        let modal, modalMessage, modalButton;
+        let confirmModal, confirmModalMessage, btnConfirmYes, btnConfirmNo;
+        let confirmCallback = null;
+        let editItemModal, editItemNameInput, editItemPriceInput, btnSaveItemChanges, btnCancelItemEdit, editItemId, editItemStallId;
+
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'my-event-wallet';
+        let views = {};
+        let loadingMessageEl;
+
+        // --- FIREBASE COLLECTION REFERENCES ---
+        const usersRef = () => collection(db, 'artifacts', appId, 'public', 'data', 'users');
+        const stallsRef = () => collection(db, 'artifacts', appId, 'public', 'data', 'stalls');
+        const transactionsRef = () => collection(db, 'artifacts', appId, 'public', 'data', 'transactions');
+        const configRef = () => doc(db, 'artifacts', appId, 'public', 'data', 'eventConfig', 'config');
+        const classesRef = () => doc(db, 'artifacts', appId, 'public', 'data', 'eventConfig', 'classes');
+        const eventInfoRef = () => doc(db, 'artifacts', appId, 'public', 'data', 'eventConfig', 'info');
+        const votesRef = () => collection(db, 'artifacts', appId, 'public', 'data', 'votes');
+        const votingConfigRef = () => doc(db, 'artifacts', appId, 'public', 'data', 'eventConfig', 'voting');
+        
+        let studentVotesCache = {}; 
+
+        document.addEventListener('DOMContentLoaded', () => {
+            setupDOMCache();
+            initFirebase();
+        });
+
+        function setupDOMCache() {
+            views = {
+                home: document.getElementById('homeView'),
+                adminLogin: document.getElementById('adminLoginView'),
+                adminDashboard: document.getElementById('adminDashboardView'),
+                scanner: document.getElementById('scannerView'),
+                studentDashboard: document.getElementById('studentDashboardView'),
+                stallDashboard: document.getElementById('stallDashboardView'),
+                stallPayment: document.getElementById('stallPaymentView'),
+                loading: document.getElementById('loadingView'),
+                adminRecharge: document.getElementById('adminRechargeView'),
+            };
+            modal = document.getElementById('modal');
+            modalMessage = document.getElementById('modalMessage');
+            modalButton = document.getElementById('modalButton');
+            confirmModal = document.getElementById('confirmModal');
+            confirmModalMessage = document.getElementById('confirmModalMessage');
+            btnConfirmYes = document.getElementById('btnConfirmYes');
+            btnConfirmNo = document.getElementById('btnConfirmNo');
+            loadingMessageEl = document.getElementById('loadingMessage');
+            editItemModal = document.getElementById('editItemModal');
+            editItemNameInput = document.getElementById('editItemNameInput');
+            editItemPriceInput = document.getElementById('editItemPriceInput');
+            btnSaveItemChanges = document.getElementById('btnSaveItemChanges');
+            btnCancelItemEdit = document.getElementById('btnCancelItemEdit');
+            editItemId = document.getElementById('editItemId');
+            editItemStallId = document.getElementById('editItemStallId');
+
+            attachHomeListeners();
+            attachAdminLoginListeners();
+            attachScannerListeners();
+            attachAdminDashboardListeners();
+            attachStudentDashboardListeners();
+            attachStallDashboardListeners();
+            attachStallPaymentListeners();
+            attachAdminRechargeListeners();
+
+            if (modalButton) modalButton.onclick = () => modal?.classList.add('hidden');
+            if (btnConfirmNo) btnConfirmNo.onclick = () => { confirmCallback = null; confirmModal?.classList.add('hidden'); };
+            if (btnConfirmYes) btnConfirmYes.onclick = () => { if (confirmCallback) confirmCallback(); confirmCallback = null; confirmModal?.classList.add('hidden'); };
+            if (btnCancelItemEdit) btnCancelItemEdit.onclick = () => editItemModal?.classList.add('hidden');
+            if (btnSaveItemChanges) btnSaveItemChanges.onclick = handleSaveItemChanges;
+            
+            const btnCancelVotingEdit = document.getElementById('btnCancelVotingEdit');
+            const btnSaveVotingOptions = document.getElementById('btnSaveVotingOptions');
+            if(btnCancelVotingEdit) btnCancelVotingEdit.onclick = () => document.getElementById('editVotingOptionsModal')?.classList.add('hidden');
+            if(btnSaveVotingOptions) btnSaveVotingOptions.onclick = handleSaveVotingOptions;
+
+            // NEW: Add Admin Listeners
+            const btnAddSubAdmin = document.getElementById('btnAddSubAdmin');
+            if(btnAddSubAdmin) btnAddSubAdmin.onclick = createSubAdmin;
+        }
+
+        async function initFirebase() {
+            try {
+               const firebaseConfig = {
+                apiKey: "AIzaSyCyO_9PPeXvfwuxg3lQPRnE_xCzE8w66io",
+                authDomain: "testevent-8adb7.firebaseapp.com",
+                projectId: "testevent-8adb7",
+                storageBucket: "testevent-8adb7.firebasestorage.app",
+                messagingSenderId: "540880143026",
+                appId: "1:540880143026:web:b616d44909db4ca805bfab",
+                measurementId: "G-J5VTY8G4SX"
+};
+
+                let effectiveConfig;
+                if (typeof __firebase_config !== 'undefined' && __firebase_config) {
+                    effectiveConfig = JSON.parse(__firebase_config);
+                } else if (typeof firebaseConfig !== 'undefined') {
+                    effectiveConfig = firebaseConfig;
+                } else {
+                    showAlert("SETUP REQUIRED: Firebase configuration is missing.");
+                    return;
+                }
+
+                const app = initializeApp(effectiveConfig);
+                db = getFirestore(app);
+                auth = getAuth(app);
+                analytics = getAnalytics(app);
+                setLogLevel('Debug');
+
+                await setPersistence(auth, inMemoryPersistence);
+
+                onAuthStateChanged(auth, async (user) => {
+                    if (!user) {
+                        showLoading('Connecting to event...');
+                        try {
+                            if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+                                await signInWithCustomToken(auth, __initial_auth_token);
+                            } else {
+                                await signInAnonymously(auth);
+                            }
+                        } catch (error) {
+                            console.error("Auth Error:", error);
+                            showAlert(`Error connecting: ${error.message}`);
+                            hideLoading();
+                        }
+                    } else {
+                        preloadAllStallMenus();
+                        loadEventInfo();
+                        loadGlobalConfig();
+                        loadVotingConfig();
+                        hideLoading();
+                        showView('home');
+                    }
+                });
+
+            } catch (error) {
+                console.error("Firebase Init Error:", error);
+                showAlert("Critical error loading app configuration.");
+            }
+        }
+
+        function preloadAllStallMenus() {
+            onSnapshot(stallsRef(), (snapshot) => {
+                appState.allStallMenus = {};
+                appState.allStallsForExport = [];
+                snapshot.forEach(doc => {
+                    const stallData = doc.data();
+                    appState.allStallMenus[doc.id] = {
+                        name: stallData.name,
+                        menu: stallData.menu || []
+                    };
+                    appState.allStallsForExport.push({ id: doc.id, name: stallData.name, role: 'stall' });
+                });
+                if (appState.currentView === 'adminDashboard') updateAdminStallBulkDownloadButton();
+                if (appState.currentUser && appState.currentUser.role === 'student' && appState.currentView === 'studentDashboard') loadStudentStallList();
+            });
+        }
+
+        function loadGlobalConfig() {
+            onSnapshot(configRef(), (docSnap) => {
+                if (docSnap.exists()) {
+                    const data = docSnap.data();
+                    appState.globalConfig = {
+                        ...appState.globalConfig,
+                        ...data,
+                        adminAccounts: data.adminAccounts || [] // Ensure array exists
+                    };
+                }
+                if (appState.currentView === 'adminDashboard') {
+                    updateAdminGlobalConfigUI();
+                    renderAdminAccountsList(); // Refresh admin list
+                }
+                updateGlobalTextUI();
+            });
+        }
+
+        function updateGlobalTextUI() {
+            const config = appState.globalConfig;
+            const homeSubtitle = document.querySelector('#homeView header .text-lg');
+            if(homeSubtitle) homeSubtitle.textContent = `${config.schoolName} - ${config.eventName}`;
+            const passEl = document.getElementById('student-printable-pass');
+            if (passEl) {
+                const nameEl = passEl.querySelector('h3');
+                const addressEl = passEl.querySelector('p.text-xs.text-gray-600');
+                const eventNameEl = passEl.querySelector('p.text-sm.font-medium.text-gray-700');
+                const dateEl = passEl.querySelector('p.text-sm.font-semibold.text-gray-700');
+                if(nameEl) nameEl.textContent = config.schoolName;
+                if(addressEl) addressEl.textContent = config.schoolAddress;
+                if(eventNameEl) eventNameEl.textContent = config.eventName;
+                if(dateEl) dateEl.textContent = `Date: ${config.eventDate}`;
+            }
+            const adminSchoolNameEl = document.querySelector('#adminDashboardView header p.text-sm.text-gray-400');
+            if (adminSchoolNameEl) adminSchoolNameEl.textContent = config.schoolName;
+        }
+
+        function updateAdminStallBulkDownloadButton() {
+            const btn = document.getElementById('btnDownloadAllStallPasses');
+            if (btn) btn.classList.toggle('hidden', appState.allStallsForExport.length === 0);
+        }
+
+        function loadEventInfo() {
+            onSnapshot(eventInfoRef(), (docSnap) => {
+                let content = "Welcome to the event! Event details will be posted here by the admin.";
+                if (docSnap.exists() && docSnap.data().content) content = docSnap.data().content;
+                appState.eventInfo = content;
+                if (appState.currentView === 'studentDashboard') document.getElementById('studentEventInfo').innerHTML = formatEventInfo(content);
+                else if (appState.currentView === 'stallDashboard') document.getElementById('stallEventInfo').innerHTML = formatEventInfo(content);
+                else if (appState.currentView === 'adminDashboard') document.getElementById('adminEventInfoTextarea').value = content;
+            });
+        }
+        
+        function loadVotingConfig() {
+            onSnapshot(votingConfigRef(), (docSnap) => {
+                let config = [];
+                if (docSnap.exists() && docSnap.data().categories && Array.isArray(docSnap.data().categories)) {
+                    config = docSnap.data().categories;
+                }
+                appState.votingConfig = config;
+                if (appState.currentView === 'adminDashboard' && !document.getElementById('panel-event').classList.contains('hidden')) renderAdminVotingConfig();
+                renderVotingCategories(document.getElementById('votingCategoriesList'));
+            });
+        }
+        
+        function formatEventInfo(text) {
+           let escapedText = text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+           return escapedText.replace(/\n/g, '<br>');
+        }
+
+        function showView(viewId) {
+            cleanupListeners();
+            stopAllScanners();
+            appState.currentView = viewId;
+            Object.values(views).forEach(v => v?.classList.add('hidden'));
+            if (views[viewId]) views[viewId].classList.remove('hidden');
+            hideLoading();
+        }
+
+        function showLoading(message) {
+            if (loadingMessageEl) loadingMessageEl.textContent = message;
+            if (views.loading) views.loading.classList.remove('hidden');
+        }
+
+        function hideLoading() {
+            if (views.loading) views.loading.classList.add('hidden');
+        }
+
+        function showAlert(message) {
+            if (modalMessage && modal) {
+                modalMessage.textContent = message;
+                modal.classList.remove('hidden');
+            }
+        }
+        
+        function showConfirm(message, onYesCallback) {
+             if (confirmModalMessage && confirmModal) {
+                confirmModalMessage.textContent = message;
+                confirmCallback = onYesCallback;
+                confirmModal.classList.remove('hidden');
+            }
+        }
+
+        function cleanupListeners() {
+            currentUnsubscribes.forEach(unsub => {
+                if (typeof unsub === 'function') unsub();
+                else if (unsub && typeof unsub.unsub === 'function') unsub.unsub();
+            });
+            currentUnsubscribes = [];
+        }
+
+        function stopAllScanners() {
+            [html5QrCode, stallQrScanner, adminRechargeQrScanner].forEach(scanner => {
+                try {
+                    if (scanner && (scanner.isScanning || scanner.getState() === 2)) scanner.stop();
+                } catch (e) {}
+            });
+        }
+        
+        function escapeHTML(str) {
+            if (typeof str !== 'string') return '';
+            return str.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#039;');
+        }
+
+        function logout() {
+            appState.currentUser = null;
+            appState.scannedStudentId = null;
+            appState.stallCart = {};
+            showView('home');
+        }
+
+        function attachHomeListeners() {
+            document.getElementById('btnAdminLogin').onclick = () => showView('adminLogin');
+            document.getElementById('btnStallLogin').onclick = () => startScanner('stall');
+            document.getElementById('btnStudentLogin').onclick = () => startScanner('student');
+        }
+
+        function attachScannerListeners() {
+            document.getElementById('btnCancelScan').onclick = () => showView('home');
+        }
+
+        function startScanner(loginType) {
+            showView('scanner');
+            document.getElementById('scannerTitle').textContent = `Scan ${loginType.charAt(0).toUpperCase() + loginType.slice(1)} QR Code`;
+            if (!html5QrCode) html5QrCode = new Html5Qrcode("qr-reader");
+            
+            html5QrCode.start({ facingMode: "environment" }, { fps: 10, qrbox: { width: 250, height: 250 } }, (decodedText) => handleLoginScan(decodedText, loginType))
+                .catch(err => {
+                    console.error("Scanner start error:", err);
+                    showAlert("Could not start camera.");
+                    showView('home');
+                });
+        }
+
+        async function handleLoginScan(userId, loginType) {
+            stopAllScanners();
+            showLoading('Verifying QR Code...');
+            try {
+                const userDoc = await getDoc(doc(usersRef(), userId));
+                if (!userDoc.exists()) throw new Error('Invalid QR Code.');
+                const user = userDoc.data();
+                if (user.role !== loginType) throw new Error(`Incorrect QR Code type (${user.role}).`);
+                appState.currentUser = { id: userId, ...user };
+                if (loginType === 'student') loadStudentDashboard();
+                else if (loginType === 'stall') loadStallDashboard();
+            } catch (error) {
+                showAlert(error.message);
+                showView('home');
+            }
+        }
+
+        // --- UPDATED ADMIN LOGIN LOGIC ---
+        function attachAdminLoginListeners() {
+            document.getElementById('btnAdminLoginBack').onclick = () => showView('home');
+
+            document.getElementById('btnAdminLoginSubmit').onclick = async () => {
+                const usernameInput = document.getElementById('adminUsername');
+                const passwordInput = document.getElementById('adminPassword');
+                const username = usernameInput.value.trim();
+                const password = passwordInput.value;
+
+                if (!username || !password) return showAlert('Please enter username and password.');
+
+                showLoading('Verifying credentials...');
+                try {
+                    const configSnap = await getDoc(configRef());
+                    let adminAccounts = [];
+                    let masterPassword = 'nhibatunga'; 
+
+                    if (configSnap.exists()) {
+                        const data = configSnap.data();
+                        adminAccounts = data.adminAccounts || [];
+                        if (data.adminPassword) masterPassword = data.adminPassword;
+                    }
+
+                    // 1. Check legacy/default master admin
+                    if (username === 'admin' && password === masterPassword) {
+                        loadAdminDashboard('master_admin');
+                        return;
+                    }
+
+                    // 2. Check admin list from Firestore
+                    const matchedAdmin = adminAccounts.find(acc => acc.username === username && acc.password === password);
+
+                    if (matchedAdmin) {
+                        loadAdminDashboard(matchedAdmin.role || 'sub_admin'); // 'master_admin' or 'sub_admin'
+                    } else {
+                        throw new Error('Invalid username or password.');
+                    }
+                } catch (error) {
+                    console.error("Admin Login Error:", error);
+                    showAlert(error.message);
+                    passwordInput.value = '';
+                    hideLoading();
+                }
+            };
+        }
+
+        function refreshAdminData() {
+            showLoading('Refreshing all admin data...');
+            loadAdminStudents(); 
+            if(appState.currentUser.role === 'master_admin') {
+                loadAdminStallsAndMenus(); 
+                loadAdminReports(); 
+                loadAdminClasses();
+                loadAdminVotingResults();
+            }
+            loadEventInfo();
+            loadGlobalConfig();
+            setTimeout(hideLoading, 500); 
+        }
+
+        function refreshStudentData() {
+            showLoading('Refreshing student data...');
+            loadStudentDashboard(); 
+            setTimeout(hideLoading, 500);
+        }
+
+        function refreshStallData() {
+            showLoading('Refreshing stall data...');
+            loadStallDashboard(); 
+            setTimeout(hideLoading, 500);
+        }
+
+        function attachAdminDashboardListeners() {
+            document.getElementById('btnAdminLogout').onclick = logout;
+            document.getElementById('btnAdminRefresh').onclick = refreshAdminData;
+
+            const tabs = document.querySelectorAll('#adminDashboardView .admin-tab');
+            const tabPanels = document.querySelectorAll('#adminDashboardView .admin-tab-panel');
+            tabs.forEach(tab => {
+                tab.onclick = () => {
+                    tabs.forEach(t => { t.classList.replace('bg-blue-600', 'bg-gray-700'); t.classList.add('text-gray-300'); });
+                    tabPanels.forEach(p => p.classList.add('hidden'));
+                    tab.classList.replace('bg-gray-700', 'bg-blue-600');
+                    tab.classList.remove('text-gray-300');
+                    const targetPanel = document.getElementById(tab.dataset.target);
+                    if (targetPanel) targetPanel.classList.remove('hidden');
+                };
+            });
+
+            document.getElementById('btnAdminGenerateStudent').onclick = () => generateUser('student');
+            document.getElementById('btnAdminBulkImport').onclick = handleBulkImport;
+            document.getElementById('btnAdminRechargeStudent').onclick = startAdminRechargeScan;
+            document.getElementById('adminSearchClassSelect').onchange = handleClassFilterChange;
+            document.getElementById('btnDownloadAllPasses').onclick = generateClassPDF;
+            document.getElementById('btnAdminSearchStudent').onclick = searchStudentByName;
+            
+            document.getElementById('btnAdminGenerateStall').onclick = () => generateUser('stall');
+            document.getElementById('btnAdminAddMenuItem').onclick = addMenuItem;
+            document.getElementById('btnAdminSearchStall').onclick = searchStall;
+            document.getElementById('btnDownloadAllStallPasses').onclick = () => generateBulkQRPasses(appState.allStallsForExport, 'stall');
+            
+            document.getElementById('btnAdminAddClass').onclick = addAdminClass;
+            document.getElementById('btnExportCSV').onclick = exportTransactionsToCSV;
+            document.getElementById('btnAdminRefreshReports').onclick = () => loadAdminReports();
+            document.getElementById('btnAdminSaveEventInfo').onclick = handleSaveEventInfo;
+            document.getElementById('btnAdminAddVotingCategory').onclick = addVotingCategory;
+            document.getElementById('btnAdminSaveGlobalConfig').onclick = handleSaveGlobalConfig;
+        }
+
+        async function handleSaveEventInfo() {
+            const newContent = document.getElementById('adminEventInfoTextarea').value;
+            showLoading("Saving event info...");
+            try {
+                await setDoc(eventInfoRef(), { content: newContent }, { merge: true });
+                showAlert("Event info saved successfully!");
+            } catch (error) {
+                showAlert("Error saving event info: " + error.message);
+            } finally { hideLoading(); }
+        }
+
+        async function handleSaveGlobalConfig() {
+            const schoolName = document.getElementById('adminSchoolNameInput').value;
+            const schoolAddress = document.getElementById('adminSchoolAddressInput').value;
+            const eventName = document.getElementById('adminEventNameInput').value;
+            const eventDate = document.getElementById('adminEventDateInput').value;
+            if (!schoolName || !schoolAddress || !eventName || !eventDate) return showAlert("All global configuration fields must be filled.");
+
+            showLoading("Saving global configuration...");
+            try {
+                await setDoc(configRef(), { schoolName, schoolAddress, eventName, eventDate }, { merge: true });
+                showAlert("Global configuration saved successfully!");
+            } catch (error) {
+                showAlert("Error saving global config: " + error.message);
+            } finally { hideLoading(); }
+        }
+
+        function updateAdminGlobalConfigUI() {
+            const config = appState.globalConfig;
+            document.getElementById('adminSchoolNameInput').value = config.schoolName;
+            document.getElementById('adminSchoolAddressInput').value = config.schoolAddress;
+            document.getElementById('adminEventNameInput').value = config.eventName;
+            document.getElementById('adminEventDateInput').value = config.eventDate;
+        }
+
+        function displayUserQR(containerElement, user) {
+            containerElement.innerHTML = ''; containerElement.classList.remove('hidden');
+            const passId = `printable-pass-${user.id}`, qrInnerId = `qr-code-inner-${user.id}`;
+            const isAdmin = appState.currentUser && (appState.currentUser.role === 'admin' || appState.currentUser.role === 'master_admin' || appState.currentUser.role === 'sub_admin');
+            const isStall = user.role === 'stall';
+            const passTitle = isStall ? 'STALL QR PASS' : 'ENTRY PASS';
+            const typeDetail = isStall ? `Stall Name: ${user.name}` : `Class: ${user.class || 'N/A'}`;
+            const config = appState.globalConfig; 
+
+            containerElement.innerHTML = `
+                <div id="${passId}" class="printable-area bg-white text-black p-6 rounded-lg shadow-lg max-w-xs mx-auto border-4 ${isStall ? 'border-green-600' : 'border-blue-600'}">
+                    <div class="text-center border-b pb-4 border-gray-300">
+                        <h3 class="text-xl font-bold text-gray-800">${config.schoolName}</h3>
+                        <p class="text-xs text-gray-600">${config.schoolAddress}</p>
+                    </div>
+                    <div class="my-4 text-center">
+                        <p class="text-sm font-medium text-gray-700">${config.eventName}</p>
+                        <p class="text-2xl font-bold ${isStall ? 'text-green-600' : 'text-blue-600'}">${passTitle}</p>
+                        <p class="text-sm font-semibold text-gray-700">Date: ${config.eventDate}</p>
+                    </div>
+                    <div class="my-4 text-center">
+                        <p class="text-lg font-bold text-black">${user.name}</p>
+                        <p class="text-base text-gray-700">${typeDetail}</p>
+                    </div>
+                    <div id="${qrInnerId}" class="flex justify-center p-4 bg-white rounded-lg"></div>
+                    <p class="text-xs text-center break-all text-gray-500">${user.id}</p>
+                </div>
+                ${isAdmin ? `
+                <div class="flex space-x-2 mt-4 print-hide">
+                    <button onclick="printPass('${passId}')" class="w-full bg-blue-600 hover:bg-blue-700 text-white font-bold py-2 px-4 rounded-lg">Print Pass</button>
+                    <button onclick="downloadQR('${qrInnerId}', '${user.name}')" class="w-full bg-gray-600 hover:bg-gray-700 text-white font-bold py-2 px-4 rounded-lg">Download QR</button>
+                </div>` : ''}
+            `;
+            new QRCode(document.getElementById(qrInnerId), { text: user.id, width: 200, height: 200, correctLevel: QRCode.CorrectLevel.H });
+        }
+        
+        window.printPass = function(elementId) {
+             const passElement = document.getElementById(elementId);
+            if (passElement) {
+                passElement.classList.add('print-this-one');
+                window.print();
+                passElement.classList.remove('print-this-one');
+            }
+        }
+        window.downloadQR = function(qrContainerId, name) {
+             const qrContainer = document.getElementById(qrContainerId);
+             if (qrContainer) {
+                 const qrImage = qrContainer.querySelector('img');
+                 if (qrImage) {
+                     const link = document.createElement('a');
+                     link.href = qrImage.src;
+                     link.download = `qr_${name.replace(/ /g, '_')}.png`;
+                     link.click();
+                 }
+             }
+        }
+
+        async function handleClassFilterChange(e) {
+            const className = e.target.value;
+            const studentListEl = document.getElementById('adminStudentListByClass');
+            const qrContainer = document.getElementById('adminSearchQRContainer');
+            const btnDownloadAll = document.getElementById('btnDownloadAllPasses');
+            studentListEl.innerHTML = ''; qrContainer.innerHTML = ''; qrContainer.classList.add('hidden'); btnDownloadAll.classList.add('hidden');
+            appState.currentClassStudentList = []; 
+            if (!className) return;
+
+            showLoading('Fetching students...');
+            try {
+                const q = query(usersRef(), where('role', '==', 'student'), where('class', '==', className));
+                const snapshot = await getDocs(q);
+                if (snapshot.empty) throw new Error('No students found in this class.');
+                appState.currentClassStudentList = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+
+                studentListEl.innerHTML = appState.currentClassStudentList.map(student =>
+                    `<button class="btn-show-qr w-full text-left bg-gray-700 hover:bg-gray-600 p-3 rounded-lg" data-id="${student.id}" data-name="${student.name}" data-class="${student.class}">${student.name}</button>`
+                ).join('');
+
+                document.querySelectorAll('.btn-show-qr').forEach(btn => {
+                    btn.onclick = (e) => {
+                        document.querySelectorAll('.btn-show-qr').forEach(b => b.classList.remove('bg-blue-600'));
+                        e.currentTarget.classList.add('bg-blue-600');
+                        displayUserQR(qrContainer, { role: 'student', ...e.currentTarget.dataset });
+                    };
+                });
+                btnDownloadAll.classList.remove('hidden');
+            } catch (error) {
+                studentListEl.innerHTML = `<p class="text-${error.message.startsWith('No students') ? 'gray-400' : 'red-500'}">${error.message}</p>`;
+            } finally { hideLoading(); }
+        }
+
+        function getPassHtml(user, qrId) {
+            const isStall = user.role === 'stall';
+            const passTitle = isStall ? 'STALL QR PASS' : 'ENTRY PASS';
+            const typeDetail = isStall ? `Stall Name: ${user.name}` : `Class: ${user.class || 'N/A'}`;
+            const borderColor = isStall ? '#10B981' : '#2563EB'; 
+            const config = appState.globalConfig; 
+            return `<div class="printable-area bg-white text-black p-6 rounded-lg shadow-lg border-4" style="width: 350px; height: auto; box-sizing: border-box; border-color: ${borderColor};">
+                    <div class="text-center border-b pb-4 border-gray-300">
+                        <h3 class="text-xl font-bold text-gray-800" style="font-size: 1.25rem; line-height: 1.75rem;">${config.schoolName}</h3>
+                        <p class="text-xs text-gray-600" style="font-size: 0.75rem; line-height: 1rem;">${config.schoolAddress}</p>
+                    </div>
+                    <div class="my-4 text-center">
+                        <p class="text-sm font-medium text-gray-700" style="font-size: 0.875rem; line-height: 1.25rem;">${config.eventName}</p>
+                        <p class="text-2xl font-bold" style="font-size: 1.5rem; line-height: 2rem; color: ${borderColor};">${passTitle}</p>
+                        <p class="text-sm font-semibold text-gray-700" style="font-size: 0.875rem; line-height: 1.25rem;">Date: ${config.eventDate}</p>
+                    </div>
+                    <div class="my-4 text-center">
+                        <p class="text-lg font-bold text-black" style="font-size: 1.125rem; line-height: 1.75rem;">${user.name}</p>
+                        <p class="text-base text-gray-700" style="font-size: 1rem; line-height: 1.5rem;">${typeDetail}</p>
+                    </div>
+                    <div id="${qrId}" class="flex justify-center p-4 bg-white rounded-lg" style="display: flex; justify-content: center; padding: 1rem; background-color: #ffffff; border-radius: 0.5rem;"></div>
+                    <p class="text-xs text-center break-all text-gray-500" style="font-size: 0.75rem; line-height: 1rem; word-break: break-all;">${user.id}</p>
+                </div>`;
+        }
+
+        async function generateBulkQRPasses(users, userType) {
+            if (!users || users.length === 0) return showAlert(`No ${userType}s selected.`);
+            if (typeof window.jspdf === 'undefined' || typeof window.html2canvas === 'undefined') return showAlert("PDF libraries not loaded.");
+
+            const fileName = `${userType}_passes_${new Date().toISOString().split('T')[0]}`;
+            showLoading(`Generating PDF...`);
+
+            const { jsPDF } = window.jspdf;
+            const doc = new jsPDF('portrait', 'mm', 'a4'); 
+            let renderContainer = document.getElementById('pdf-render-container');
+            if (!renderContainer) {
+                renderContainer = document.createElement('div');
+                renderContainer.id = 'pdf-render-container';
+                renderContainer.style.position = 'absolute'; renderContainer.style.left = '-9999px'; renderContainer.style.top = '0'; renderContainer.style.width = '350px';
+                document.body.appendChild(renderContainer);
+            }
+
+            const PASS_WIDTH = 90, PASS_HEIGHT = 90, MARGIN = 10, GUTTER = 6;
+            const positions = [{x:MARGIN,y:MARGIN}, {x:MARGIN+PASS_WIDTH+GUTTER,y:MARGIN}, {x:MARGIN,y:MARGIN+PASS_HEIGHT+GUTTER}, {x:MARGIN+PASS_WIDTH+GUTTER,y:MARGIN+PASS_HEIGHT+GUTTER}, {x:MARGIN,y:MARGIN+2*(PASS_HEIGHT+GUTTER)}, {x:MARGIN+PASS_WIDTH+GUTTER,y:MARGIN+2*(PASS_HEIGHT+GUTTER)}];
+            let userCounter = 0;
+
+            for (const user of users) {
+                const passIndex = userCounter % 6; 
+                const { x, y } = positions[passIndex];
+                if (userCounter > 0 && passIndex === 0) doc.addPage();
+                showLoading(`Generating... (${userCounter + 1} / ${users.length})`);
+                const qrId = `pdf-qr-${user.id}`;
+                renderContainer.innerHTML = getPassHtml({ ...user, role: user.role || userType.split('_')[0] }, qrId);
+                new QRCode(document.getElementById(qrId), { text: user.id, width: 200, height: 200, correctLevel: QRCode.CorrectLevel.H });
+                await new Promise(resolve => setTimeout(resolve, 150)); 
+
+                try {
+                    const canvas = await html2canvas(renderContainer.firstElementChild, { scale: 2, useCORS: true, logging: false });
+                    const imgData = canvas.toDataURL('image/jpeg', 0.9);
+                    const imgProps = doc.getImageProperties(imgData);
+                    let finalWidth = PASS_WIDTH, finalHeight = (imgProps.height * finalWidth) / imgProps.width;
+                    if (finalHeight > PASS_HEIGHT) { finalHeight = PASS_HEIGHT; finalWidth = (imgProps.width * finalHeight) / imgProps.height; }
+                    const xOffset = x + (PASS_WIDTH - finalWidth) / 2;
+                    const yOffset = y + (PASS_HEIGHT - finalHeight) / 2;
+                    doc.addImage(imgData, 'JPEG', xOffset, yOffset, finalWidth, finalHeight);
+                    doc.setDrawColor(220, 220, 220); doc.rect(x, y, PASS_WIDTH, PASS_HEIGHT);
+                    userCounter++;
+                } catch (error) { console.error("PDF generation failed for", user.name, error); }
+                renderContainer.innerHTML = '';
+            }
+            hideLoading();
+            doc.save(`${fileName}.pdf`);
+        }
+
+        async function generateClassPDF() {
+            const students = appState.currentClassStudentList.map(s => ({ ...s, role: 'student' }));
+            const className = students[0]?.class || "all_students";
+            await generateBulkQRPasses(students, `students_${className.replace(/ /g, '_')}`);
+        }
+
+        async function searchStall() {
+            const stallName = document.getElementById('adminSearchStallName').value;
+            if (!stallName) return showAlert('Please enter stall name.');
+            showLoading('Searching...'); document.getElementById('adminSearchStallQRContainer').innerHTML = '';
+            try {
+                const q = query(usersRef(), where('role', '==', 'stall'), where('name', '==', stallName));
+                const snapshot = await getDocs(q);
+                if (snapshot.empty) throw new Error('No stall found.');
+                const stallUser = { id: snapshot.docs[0].id, role: 'stall', ...snapshot.docs[0].data() };
+                displayUserQR(document.getElementById('adminSearchStallQRContainer'), stallUser);
+            } catch (error) { showAlert(error.message); } finally { hideLoading(); }
+        }
+
+        async function searchStudentByName() {
+            const studentName = document.getElementById('adminSearchStudentName').value;
+            if (!studentName) return showAlert('Please enter student name.');
+            showLoading('Searching...'); document.getElementById('adminSearchStudentQRContainer').innerHTML = '';
+            try {
+                const q = query(usersRef(), where('role', '==', 'student'), where('name', '==', studentName));
+                const snapshot = await getDocs(q);
+                if (snapshot.empty) throw new Error('No student found.');
+                const studentUser = { id: snapshot.docs[0].id, role: 'student', ...snapshot.docs[0].data() };
+                displayUserQR(document.getElementById('adminSearchStudentQRContainer'), studentUser);
+            } catch (error) { showAlert(error.message); } finally { hideLoading(); }
+        }
+
+        // --- UPDATED LOAD ADMIN DASHBOARD ---
+        function loadAdminDashboard(role = 'master_admin') {
+            showView('adminDashboard');
+            appState.currentUser = { id: 'admin', role: role };
+            updateAdminGlobalConfigUI();
+
+            // Handle Role-Based UI
+            const allTabs = document.querySelectorAll('.admin-tab');
+            const masterOnlyElements = [
+                document.querySelector('[data-target="panel-stalls"]'),
+                document.querySelector('[data-target="panel-classes"]'),
+                document.querySelector('[data-target="panel-reports"]'),
+                document.querySelector('[data-target="panel-event"]'),
+                document.querySelector('[data-target="panel-admins"]') // New tab
+            ];
+            
+            // Hide all master tabs for sub-admins
+            if (role === 'sub_admin') {
+                masterOnlyElements.forEach(el => el.classList.add('hidden'));
+                // Force switch to Students tab
+                document.querySelector('[data-target="panel-students"]').click();
+            } else {
+                masterOnlyElements.forEach(el => el.classList.remove('hidden'));
+                // Default to first tab
+                document.querySelector('[data-target="panel-students"]').click();
+                
+                // Load Master-only data
+                loadAdminStallsAndMenus();
+                loadAdminReports();
+                loadAdminClasses();
+                loadAdminVotingResults();
+                renderAdminAccountsList(); // New function for master
+            }
+
+            // Common Data
+            loadAdminStudents();
+            const eventTextarea = document.getElementById('adminEventInfoTextarea');
+            if (eventTextarea) eventTextarea.value = appState.eventInfo;
+            renderAdminVotingConfig();
+            updateAdminStallBulkDownloadButton();
+        }
+
+        // --- NEW ADMIN ACCOUNT MANAGEMENT ---
+        async function createSubAdmin() {
+            const userIn = document.getElementById('newAdminUsername');
+            const passIn = document.getElementById('newAdminPassword');
+            const username = userIn.value.trim();
+            const password = passIn.value.trim();
+
+            if (!username || !password) return showAlert("Enter valid username and password.");
+            if (username.toLowerCase() === 'admin') return showAlert("Username 'admin' is reserved.");
+
+            showLoading("Creating Sub-Admin...");
+            try {
+                const configDoc = await getDoc(configRef());
+                let accounts = [];
+                if(configDoc.exists()) accounts = configDoc.data().adminAccounts || [];
+
+                if(accounts.find(a => a.username === username)) throw new Error("Username already exists.");
+
+                accounts.push({ username, password, role: 'sub_admin' });
+                await setDoc(configRef(), { adminAccounts: accounts }, { merge: true });
+                
+                userIn.value = ''; passIn.value = '';
+                showAlert("Sub-Admin created!");
+            } catch (e) {
+                showAlert("Error: " + e.message);
+            } finally { hideLoading(); }
+        }
+
+        async function deleteSubAdmin(username) {
+            showLoading("Deleting Admin...");
+            try {
+                const configDoc = await getDoc(configRef());
+                if (!configDoc.exists()) return;
+                let accounts = configDoc.data().adminAccounts || [];
+                const updated = accounts.filter(a => a.username !== username);
+                await setDoc(configRef(), { adminAccounts: updated }, { merge: true });
+                showAlert("Admin deleted.");
+            } catch (e) { showAlert("Error: " + e.message); } finally { hideLoading(); }
+        }
+
+        function renderAdminAccountsList() {
+            const listEl = document.getElementById('adminAccountsList');
+            if(!listEl) return;
+            const accounts = appState.globalConfig.adminAccounts || [];
+            
+            if (accounts.length === 0) {
+                listEl.innerHTML = '<p class="text-gray-400">No sub-admins created.</p>';
+                return;
+            }
+
+            listEl.innerHTML = accounts.map(acc => `
+                <div class="bg-gray-700 p-3 rounded-lg flex justify-between items-center">
+                    <div>
+                        <span class="font-bold text-white">${acc.username}</span>
+                        <span class="text-xs text-gray-400 ml-2">(${acc.role})</span>
+                    </div>
+                    <button class="btn-delete-admin bg-red-600 hover:bg-red-700 text-white px-3 py-1 rounded text-sm" data-username="${acc.username}">Delete</button>
+                </div>
+            `).join('');
+
+            document.querySelectorAll('.btn-delete-admin').forEach(btn => {
+                btn.onclick = () => showConfirm(`Delete admin "${btn.dataset.username}"?`, () => deleteSubAdmin(btn.dataset.username));
+            });
+        }
+
+
+        async function generateUser(role) {
+            const nameInput = document.getElementById(role === 'student' ? 'adminStudentName' : 'adminStallName');
+            const qrContainer = document.getElementById(role === 'student' ? 'adminStudentQRContainer' : 'adminStallQRContainer');
+            const name = nameInput.value;
+            let studentClass = null;
+            if (role === 'student') {
+                const classSelect = document.getElementById('adminStudentClassSelect');
+                studentClass = classSelect.value;
+                if (!studentClass) return showAlert('Please select student class.');
+            }
+            if (!name) return showAlert(`Please enter ${role} name.`);
+            showLoading(`Generating ${role}...`);
+            try {
+                const newUser = { name, role, balance: role === 'student' ? 0 : null, class: studentClass, createdAt: serverTimestamp() };
+                const newDocRef = await addDoc(usersRef(), newUser);
+                const finalUserId = newDocRef.id;
+                await updateDoc(newDocRef, { userId: finalUserId });
+                if (role === 'stall') await setDoc(doc(stallsRef(), finalUserId), { name, ownerId: finalUserId, menu: [] });
+                displayUserQR(qrContainer, { id: finalUserId, name, class: studentClass, role });
+                nameInput.value = '';
+                if (role === 'student') document.getElementById('adminStudentClassSelect').value = '';
+                showAlert(`${role} created!`);
+            } catch (error) { showAlert(`Error creating ${role}.`); console.error(error); } finally { hideLoading(); }
+        }
+
+        function loadAdminClasses() {
+            const unsub = onSnapshot(classesRef(), (docSnap) => {
+                const listEl = document.getElementById('adminClassList');
+                const searchSelectEl = document.getElementById('adminSearchClassSelect');
+                const genSelectEl = document.getElementById('adminStudentClassSelect');
+                let classNames = (docSnap.exists() && docSnap.data().classNames) ? docSnap.data().classNames.sort() : [];
+                listEl.innerHTML = classNames.length === 0 ? '<p class="text-gray-400">No classes.</p>' :
+                    classNames.map(name => `<div class="bg-gray-700 p-3 rounded-lg flex justify-between items-center"><span>${name}</span><button data-name="${name}" class="btn-delete-class bg-red-600 hover:bg-red-700 text-white px-3 py-1 rounded-lg text-sm">Delete</button></div>`).join('');
+                const optionsHTML = classNames.map(name => `<option value="${name}">${name}</option>`).join('');
+                searchSelectEl.innerHTML = '<option value="">Select Class</option>' + optionsHTML;
+                genSelectEl.innerHTML = '<option value="">Select Class</option>' + optionsHTML;
+                document.querySelectorAll('.btn-delete-class').forEach(btn => {
+                    const className = btn.dataset.name;
+                    btn.onclick = () => showConfirm(`Delete class "${className}"?`, () => deleteAdminClass(className));
+                });
+            });
+            currentUnsubscribes.push(unsub);
+        }
+
+        async function addAdminClass() {
+            const name = document.getElementById('adminClassName').value.trim();
+            if (!name) return showAlert('Enter class name.');
+            showLoading('Adding...');
+            try { await setDoc(classesRef(), { classNames: arrayUnion(name) }, { merge: true }); document.getElementById('adminClassName').value = ''; }
+            catch (e) { showAlert('Error: ' + e.message); } finally { hideLoading(); }
+        }
+        async function deleteAdminClass(name) {
+            showLoading('Deleting...');
+            try { await updateDoc(classesRef(), { classNames: arrayRemove(name) }); }
+            catch (e) { showAlert('Error: ' + e.message); } finally { hideLoading(); }
+        }
+
+        function loadAdminStudents() {
+            const q = query(usersRef(), where('role', '==', 'student'));
+            const unsub = onSnapshot(q, (snapshot) => {
+                const listEl = document.getElementById('adminStudentList');
+                listEl.innerHTML = snapshot.empty ? '<p>No students.</p>' : snapshot.docs.map(d => `<div class="bg-gray-700 p-3 rounded-lg flex justify-between items-center"><div><span>${d.data().name} (${d.data().class||'N/A'})</span><span class="text-green-400 block text-sm">₹${d.data().balance.toFixed(2)}</span></div><button data-id="${d.id}" data-name="${d.data().name}" class="btn-delete-student bg-red-600 hover:bg-red-700 text-white px-3 py-1 rounded-lg text-sm">Delete</button></div>`).join('');
+                document.querySelectorAll('.btn-delete-student').forEach(btn => {
+                    const studentId = btn.dataset.id;
+                    const studentName = btn.dataset.name;
+                    btn.onclick = () => showConfirm(`Delete "${studentName}"?`, () => _deleteStudent(studentId));
+                });
+            }); 
+            currentUnsubscribes.push(unsub);
+        }
+
+        function renderMenuList(menu, stallId, isAdminView) {
+            if (!menu || menu.length === 0) return '<p class="text-sm text-gray-400">No menu items yet.</p>';
+            return menu.map(item => `
+                <div class="flex justify-between items-center text-sm bg-gray-600 px-3 py-2 rounded">
+                    <div class="flex-1 min-w-0">
+                        <span class="block font-medium truncate">${item.name}</span>
+                        <span class="font-medium text-blue-300">₹${item.price.toFixed(2)}</span>
+                        <span class="ml-2 text-xs ${item.stock <= 0 ? 'text-red-400 font-bold' : 'text-gray-300'}">(${item.stock || 0} left)</span>
+                    </div>
+                    <div class="flex items-center space-x-2 flex-shrink-0 ml-2">
+                        ${isAdminView ? `
+                        <input type="number" value="${item.stock || 0}" min="0" class="admin-stock-input bg-gray-700 text-white w-14 text-center rounded px-1 py-0.5 border border-gray-500 focus:ring-blue-500 focus:border-blue-500" data-item-id="${item.id}" data-stall-id="${stallId}">
+                        <button class="btn-edit-menu-item bg-blue-600 hover:bg-blue-700 text-white px-2 py-1 rounded text-xs" data-stall-id="${stallId}" data-item-id="${item.id}" data-name="${escapeHTML(item.name)}" data-price="${item.price}">Edit</button>
+                        <button class="btn-delete-menu-item bg-red-600 hover:bg-red-700 text-white px-2 py-1 rounded text-xs" data-stall-id="${stallId}" data-item-id="${item.id}" data-name="${escapeHTML(item.name)}">Del</button>
+                        ` : ''}
+                    </div>
+                </div>
+            `).join('');
+        }
+
+        async function updateItemStock(stallId, itemId, newStock) {
+            const stockValue = parseInt(newStock, 10);
+            if (isNaN(stockValue) || stockValue < 0) return false;
+            try {
+                await runTransaction(db, async (transaction) => {
+                    const stallDoc = await transaction.get(doc(stallsRef(), stallId));
+                    if (!stallDoc.exists()) throw new Error("Stall not found.");
+                    const menu = stallDoc.data().menu || [];
+                    const updatedMenu = menu.map(item => item.id === itemId ? { ...item, stock: stockValue } : item);
+                    transaction.update(doc(stallsRef(), stallId), { menu: updatedMenu });
+                });
+                return true;
+            } catch (error) { showAlert(`Error updating stock: ${error.message}`); return false; }
+        }
+
+        async function handleSaveItemChanges() {
+            const newName = editItemNameInput.value; const newPrice = parseFloat(editItemPriceInput.value);
+            const itemId = editItemId.value; const stallId = editItemStallId.value;
+            if (!newName || isNaN(newPrice) || newPrice <= 0) return showAlert("Invalid name or price.");
+            showLoading("Saving...");
+            try {
+                await runTransaction(db, async (transaction) => {
+                    const stallDoc = await transaction.get(doc(stallsRef(), stallId));
+                    const menu = stallDoc.data().menu || [];
+                    const updatedMenu = menu.map(item => item.id === itemId ? { ...item, name: newName, price: newPrice } : item);
+                    transaction.update(doc(stallsRef(), stallId), { menu: updatedMenu });
+                });
+                editItemModal.classList.add('hidden'); showAlert("Item updated.");
+            } catch(e) { showAlert(e.message); } finally { hideLoading(); }
+        }
+
+        async function deleteMenuItem(stallId, itemId, itemName) {
+            showLoading(`Deleting ${itemName}...`);
+            try {
+                await runTransaction(db, async (transaction) => {
+                    const stallDoc = await transaction.get(doc(stallsRef(), stallId));
+                    const menu = stallDoc.data().menu || [];
+                    const updatedMenu = menu.filter(item => item.id !== itemId);
+                    transaction.update(doc(stallsRef(), stallId), { menu: updatedMenu });
+                });
+                showAlert(`${itemName} deleted.`);
+            } catch(e) { showAlert(e.message); } finally { hideLoading(); }
+        }
+
+        function loadAdminStallsAndMenus() {
+            const unsub = onSnapshot(query(stallsRef()), (snapshot) => {
+                const listEl = document.getElementById('adminStallMenuList');
+                const selectEl = document.getElementById('adminStallSelect');
+                if (snapshot.empty) {
+                    listEl.innerHTML = '<p class="text-gray-400">No stalls.</p>'; selectEl.innerHTML = '<option value="">No stalls</option>';
+                    return;
+                }
+                listEl.innerHTML = snapshot.docs.map(doc => {
+                    const stall = doc.data();
+                    return `<div class="bg-gray-700 p-4 rounded-lg">
+                            <div class="flex justify-between items-center mb-2">
+                                <h4 class="text-lg font-semibold">${stall.name}</h4>
+                                <button data-id="${stall.ownerId}" data-name="${stall.name}" class="btn-delete-stall bg-red-600 hover:bg-red-700 text-white px-3 py-1 rounded-lg text-sm">Delete</button>
+                            </div>
+                            <div class="mt-2 space-y-1">${renderMenuList(stall.menu, doc.id, true)}</div>
+                        </div>`;
+                }).join('');
+                selectEl.innerHTML = snapshot.docs.map(doc => `<option value="${doc.id}">${doc.data().name}</option>`).join('');
+                document.querySelectorAll('.btn-delete-stall').forEach(btn => btn.onclick = () => showConfirm(`Delete stall "${btn.dataset.name}"?`, () => _deleteStall(btn.dataset.id)));
+                listEl.addEventListener('change', (e) => { if(e.target.classList.contains('admin-stock-input')) updateItemStock(e.target.dataset.stallId, e.target.dataset.itemId, e.target.value); });
+                document.querySelectorAll('.btn-edit-menu-item').forEach(btn => btn.onclick = (e) => {
+                    const { stallId, itemId, name, price } = e.currentTarget.dataset;
+                    editItemNameInput.value = name; editItemPriceInput.value = price; editItemId.value = itemId; editItemStallId.value = stallId;
+                    editItemModal.classList.remove('hidden');
+                });
+                document.querySelectorAll('.btn-delete-menu-item').forEach(btn => btn.onclick = () => showConfirm(`Delete item "${btn.dataset.name}"?`, () => deleteMenuItem(btn.dataset.stallId, btn.dataset.itemId, btn.dataset.name)));
+            });
+            currentUnsubscribes.push(unsub);
+        }
+
+        async function _deleteStall(stallId) {
+            showLoading('Deleting...');
+            try { await deleteDoc(doc(usersRef(), stallId)); await deleteDoc(doc(stallsRef(), stallId)); }
+            catch (e) { showAlert('Error: ' + e.message); } finally { hideLoading(); }
+        }
+        async function _deleteStudent(studentId) {
+             showLoading('Deleting...');
+            try { await deleteDoc(doc(usersRef(), studentId)); }
+            catch (e) { showAlert('Error: ' + e.message); } finally { hideLoading(); }
+        }
+
+        async function addMenuItem() {
+            const stallId = document.getElementById('adminStallSelect').value;
+            const name = document.getElementById('adminItemName').value;
+            const price = parseFloat(document.getElementById('adminItemPrice').value);
+            const stock = parseInt(document.getElementById('adminItemStock').value, 10);
+            if (!stallId || !name || isNaN(price) || price <= 0 || isNaN(stock) || stock < 0) return showAlert('Invalid input.');
+            showLoading('Adding item...');
+            try {
+                const newItem = { id: 'item_' + crypto.randomUUID(), name, price, stock };
+                await updateDoc(doc(stallsRef(), stallId), { menu: arrayUnion(newItem) });
+                document.getElementById('adminItemName').value = ''; document.getElementById('adminItemPrice').value = ''; document.getElementById('adminItemStock').value = '';
+                showAlert('Item added!');
+            } catch (error) { showAlert('Error adding item.'); } finally { hideLoading(); }
+        }
+
+        function loadAdminReports() {
+            currentUnsubscribes.filter(unsub => unsub.name === 'reports-tx-unsub' || unsub.name === 'reports-users-unsub').forEach(unsub => unsub.unsub());
+            let allTx = []; let studentMap = new Map();
+            const unsubTx = onSnapshot(query(transactionsRef()), snap => { allTx = snap.docs.map(d=>d.data()); _recalculateAdminReports(allTx, studentMap); });
+            const unsubUsers = onSnapshot(query(usersRef(), where('role', '==', 'student')), snap => { studentMap = new Map(snap.docs.map(d=>[d.id, d.data().class || 'N/A'])); _recalculateAdminReports(allTx, studentMap); });
+            currentUnsubscribes.push({ unsub: unsubTx, name: 'reports-tx-unsub' }, { unsub: unsubUsers, name: 'reports-users-unsub' });
+        }
+
+        function _recalculateAdminReports(transactions, studentClassMap) {
+            let totalSales = 0, totalRecharged = 0, totalRefunded = 0, purchaseCount = 0; 
+            const stallSales = {}, topItems = {}, classSpending = {};
+            transactions.forEach(tx => {
+                if (tx.type === 'purchase') {
+                    totalSales += tx.amount; purchaseCount++;
+                    stallSales[tx.stallName] = (stallSales[tx.stallName] || 0) + tx.amount;
+                    if (tx.items) tx.items.forEach(item => topItems[item.name] = (topItems[item.name] || 0) + item.quantity);
+                    const studentClass = studentClassMap.get(tx.studentId) || 'N/A';
+                    classSpending[studentClass] = (classSpending[studentClass] || 0) + tx.amount;
+                } else if (tx.type === 'recharge') totalRecharged += tx.amount; 
+                else if (tx.type === 'cash_out') totalRefunded += tx.amount;
+            });
+            document.getElementById('adminTotalRecharged').textContent = `₹${totalRecharged.toFixed(2)}`;
+            document.getElementById('adminTotalRefunded').textContent = `₹${totalRefunded.toFixed(2)}`;
+            document.getElementById('adminTotalSales').textContent = `₹${totalSales.toFixed(2)}`;
+            document.getElementById('adminOutstandingBalance').textContent = `₹${(totalRecharged - totalSales - totalRefunded).toFixed(2)}`;
+            document.getElementById('adminTotalTransactions').textContent = transactions.length;
+            document.getElementById('adminAvgPurchaseValue').textContent = `₹${(purchaseCount > 0 ? totalSales / purchaseCount : 0).toFixed(2)}`;
+            
+            const renderSummary = (el, data) => el.innerHTML = Object.keys(data).length > 0 ? Object.entries(data).sort((a,b)=>b[1]-a[1]).map(([k,v]) => `<div class="flex justify-between p-2 bg-gray-700 rounded"><span>${k}</span><span class="font-medium">${typeof v === 'number' && k.includes('Class') ? '₹'+v.toFixed(2) : v + (typeof v === 'number' ? '' : ' sold')}</span></div>`).join('') : '<p class="text-gray-400 text-sm">No data.</p>';
+            renderSummary(document.getElementById('adminStallSalesSummary'), stallSales);
+            renderSummary(document.getElementById('adminTopItemsList'), topItems);
+            renderSummary(document.getElementById('adminClassSpendingSummary'), classSpending);
+
+            document.getElementById('adminTransactionList').innerHTML = transactions.map(tx => { 
+                const time = tx.timestamp ? new Date(tx.timestamp.seconds * 1000).toLocaleTimeString() : '...';
+                const itemsStr = tx.items ? tx.items.map(i => `${i.name} (x${i.quantity})`).join(', ') : '';
+                if (tx.type === 'purchase') return `<div class="bg-gray-700 p-3 rounded-lg"><p class="font-semibold">${tx.studentName} paid ${tx.stallName}</p><p class="text-sm">${itemsStr}</p><div class="flex justify-between items-center mt-1"><span class="text-red-400 font-bold">- ₹${tx.amount.toFixed(2)}</span><span class="text-xs text-gray-400">${time}</span></div></div>`;
+                else if (tx.type === 'recharge') return `<div class="bg-gray-700 p-3 rounded-lg"><p class="font-semibold">${tx.studentName} recharged</p><div class="flex justify-between items-center mt-1"><span class="text-green-400 font-bold">+ ₹${tx.amount.toFixed(2)}</span><span class="text-xs text-gray-400">${time}</span></div></div>`;
+                else if (tx.type === 'cash_out') return `<div class="bg-gray-700 p-3 rounded-lg"><p class="font-semibold">${tx.studentName} cash out</p><div class="flex justify-between items-center mt-1"><span class="text-red-400 font-bold">- ₹${tx.amount.toFixed(2)}</span><span class="text-xs text-gray-400">${time}</span></div></div>`;
+            }).reverse().join('');
+            appState.allTransactionsForExport = transactions;
+        }
+
+        function loadAdminVotingResults() {
+             const listEl = document.getElementById('adminVotingResults');
+            onSnapshot(query(votesRef()), (snapshot) => {
+                const votes = snapshot.docs.map(d => d.data());
+                const results = {};
+                votes.forEach(v => {
+                    if (!results[v.category]) results[v.category] = { total: 0, options: {} };
+                    results[v.category].total++;
+                    results[v.category].options[v.option] = (results[v.category].options[v.option] || 0) + 1;
+                });
+                if (Object.keys(results).length === 0) listEl.innerHTML = '<p class="text-gray-400">No votes.</p>';
+                else {
+                    listEl.innerHTML = appState.votingConfig.map(cat => {
+                        const res = results[cat.id];
+                        if(!res) return '';
+                        const sorted = Object.entries(res.options).sort((a,b)=>b[1]-a[1]);
+                        return `<div class="bg-gray-700 p-4 rounded-lg"><h4 class="text-xl font-bold mb-2 text-pink-300">${cat.title} (${res.total})</h4><div class="space-y-1">${sorted.map(([opt, cnt]) => {
+                            const pct = ((cnt/res.total)*100).toFixed(1);
+                            return `<div class="flex justify-between text-sm"><span>${opt}</span><span>${cnt} (${pct}%)</span></div><div class="w-full bg-gray-600 rounded-full h-2"><div class="bg-pink-500 h-2 rounded-full" style="width: ${pct}%;"></div></div>`;
+                        }).join('')}</div></div>`;
+                    }).join('');
+                }
+            });
+        }
+
+        function renderAdminVotingConfig() {
+            const listEl = document.getElementById('adminVotingCategoriesList');
+            if(appState.votingConfig.length === 0) { listEl.innerHTML = '<p class="text-gray-400">No categories.</p>'; return; }
+            listEl.innerHTML = appState.votingConfig.map(c => `
+                <div class="bg-gray-700 p-3 rounded-lg space-y-2">
+                    <div class="flex justify-between items-center"><span class="font-bold text-lg">${c.title}</span><div class="space-x-2">
+                        <button class="btn-edit-voting-options bg-blue-600 text-white px-2 py-1 rounded text-sm" data-id="${c.id}" data-title="${escapeHTML(c.title)}" data-options="${escapeHTML(c.options.join('\n'))}">Edit</button>
+                        <button class="btn-delete-voting-category bg-red-600 text-white px-2 py-1 rounded text-sm" data-id="${c.id}" data-title="${escapeHTML(c.title)}">Del</button>
+                    </div></div><p class="text-sm space-x-1">${c.options.map(o=>`<span class="bg-gray-600 px-2 py-0.5 rounded-full text-xs">${o}</span>`).join(' ')}</p>
+                </div>`).join('');
+            document.querySelectorAll('.btn-delete-voting-category').forEach(btn => btn.onclick = () => showConfirm(`Delete category "${btn.dataset.title}"?`, () => deleteVotingCategory(btn.dataset.id, btn.dataset.title)));
+            document.querySelectorAll('.btn-edit-voting-options').forEach(btn => btn.onclick = (e) => {
+                const { id, title, options } = e.currentTarget.dataset;
+                document.getElementById('editVotingCategoryTitleDisplay').textContent = title;
+                document.getElementById('editVotingOptionsInput').value = options;
+                document.getElementById('editVotingCategoryId').value = id;
+                document.getElementById('editVotingOptionsModal').classList.remove('hidden');
+            });
+        }
+        
+        async function addVotingCategory() {
+            const title = document.getElementById('adminVotingCategoryTitle').value.trim();
+            const options = document.getElementById('adminVotingCategoryOptions').value.split('\n').map(o=>o.trim()).filter(o=>o.length>0);
+            if (!title || options.length === 0) return showAlert("Invalid category data.");
+            showLoading("Adding...");
+            try {
+                const newCat = { id: 'vote_'+crypto.randomUUID(), title, options };
+                const configDoc = await getDoc(votingConfigRef());
+                const categories = (configDoc.exists() && Array.isArray(configDoc.data().categories)) ? configDoc.data().categories : [];
+                await setDoc(votingConfigRef(), { categories: [...categories, newCat] });
+                document.getElementById('adminVotingCategoryTitle').value = ''; document.getElementById('adminVotingCategoryOptions').value = '';
+                showAlert("Category added.");
+            } catch(e) { showAlert(e.message); } finally { hideLoading(); }
+        }
+
+        async function deleteVotingCategory(id, title) {
+            showLoading(`Deleting ${title}...`);
+            try {
+                await runTransaction(db, async (tx) => {
+                    const docSnap = await tx.get(votingConfigRef());
+                    if(!docSnap.exists()) return;
+                    tx.set(votingConfigRef(), { categories: docSnap.data().categories.filter(c => c.id !== id) });
+                });
+                const q = query(votesRef(), where('category', '==', id));
+                const snap = await getDocs(q);
+                await Promise.all(snap.docs.map(d => deleteDoc(d.ref)));
+                showAlert("Category deleted.");
+            } catch(e) { showAlert(e.message); } finally { hideLoading(); }
+        }
+
+        async function handleSaveVotingOptions() {
+            const id = document.getElementById('editVotingCategoryId').value;
+            const options = document.getElementById('editVotingOptionsInput').value.split('\n').map(o=>o.trim()).filter(o=>o.length>0);
+            if (options.length === 0) return showAlert("Need options.");
+            showLoading("Saving...");
+            try {
+                 await runTransaction(db, async (tx) => {
+                    const docSnap = await tx.get(votingConfigRef());
+                    const cats = docSnap.data().categories;
+                    const idx = cats.findIndex(c => c.id === id);
+                    if(idx===-1) throw new Error("Category missing.");
+                    cats[idx].options = options;
+                    tx.update(votingConfigRef(), { categories: cats });
+                });
+                document.getElementById('editVotingOptionsModal').classList.add('hidden'); showAlert("Saved.");
+            } catch(e) { showAlert(e.message); } finally { hideLoading(); }
+        }
+
+        function exportTransactionsToCSV() {
+            if (appState.allTransactionsForExport.length === 0) return showAlert('No transactions.');
+            let csv = "Date,Time,Type,Student,Amount,Stall,Items\r\n";
+            appState.allTransactionsForExport.forEach(tx => {
+                const dt = tx.timestamp ? new Date(tx.timestamp.seconds * 1000) : new Date();
+                const itemsStr = tx.items ? tx.items.map(i => `${i.name}(x${i.quantity})`).join("|") : 'N/A';
+                csv += [dt.toLocaleDateString(), dt.toLocaleTimeString(), tx.type, `"${tx.studentName}"`, tx.amount.toFixed(2), `"${tx.stallName||'N/A'}"`, `"${itemsStr}"`].join(',') + "\r\n";
+            });
+            const link = document.createElement("a");
+            link.href = encodeURI("data:text/csv;charset=utf-8," + csv);
+            link.download = `tx_${new Date().toISOString().split('T')[0]}.csv`;
+            link.click();
+        }
+
+        // --- STUDENT LOGIC ---
+        function attachStudentDashboardListeners() {
+             document.getElementById('btnStudentLogout').onclick = logout;
+             document.getElementById('btnStudentBack').onclick = logout;
+             document.getElementById('btnStudentPrintPass').onclick = () => printPass('student-printable-pass');
+             document.getElementById('btnStudentDownloadQR').onclick = () => downloadQR('studentPassQR', appState.currentUser?.name);
+             document.getElementById('btnStudentRefresh').onclick = refreshStudentData;
+             const tabs = document.querySelectorAll('#studentDashboardView .student-tab');
+             tabs.forEach(tab => tab.onclick = () => {
+                 tabs.forEach(t => { t.classList.replace('bg-blue-600', 'bg-gray-700'); t.classList.add('text-gray-300'); });
+                 document.querySelectorAll('#studentDashboardView .student-tab-panel').forEach(p => p.classList.add('hidden'));
+                 tab.classList.replace('bg-gray-700', 'bg-blue-600'); tab.classList.remove('text-gray-300');
+                 document.getElementById(tab.dataset.target).classList.remove('hidden');
+             });
+        }
+
+        function loadStudentDashboard() {
+            showView('studentDashboard'); const user = appState.currentUser;
+            if(!user) { logout(); return; }
+            document.querySelector('[data-target="student-panel-wallet"]').click();
+            document.getElementById('studentName').textContent = user.name;
+            document.getElementById('studentIdDisplay').textContent = `ID: ${user.id}`;
+            document.getElementById('studentPassName').textContent = user.name;
+            document.getElementById('studentPassClass').textContent = user.class || 'N/A';
+            const qrContainer = document.getElementById('studentPassQR'); qrContainer.innerHTML = '';
+            new QRCode(qrContainer, { text: user.id, width: 200, height: 200 });
+            currentUnsubscribes.push(onSnapshot(doc(usersRef(), user.id), s => {
+                if(s.exists()) { appState.currentUser.balance = s.data().balance; document.getElementById('studentBalance').textContent = `₹${s.data().balance.toFixed(2)}`; } else logout();
+            }));
+            document.getElementById('studentEventInfo').innerHTML = formatEventInfo(appState.eventInfo);
+            loadStudentStallList(); loadStudentTransactionHistory(); loadStudentVotingPanel();
+        }
+
+        function loadStudentVotingPanel() {
+            currentUnsubscribes.push(onSnapshot(query(votesRef(), where('studentId', '==', appState.currentUser.id)), s => {
+                studentVotesCache = {}; s.forEach(d => studentVotesCache[d.data().category] = d.data().option);
+                renderVotingCategories(document.getElementById('votingCategoriesList'));
+            }));
+        }
+
+        function renderVotingCategories(listEl) {
+            if(!listEl) return;
+            if(appState.votingConfig.length === 0) { listEl.innerHTML = '<p class="text-gray-400">No active voting.</p>'; return; }
+            listEl.innerHTML = appState.votingConfig.map(c => {
+                const voted = studentVotesCache[c.id];
+                if (!c.options || c.options.length === 0) return '';
+                return `<div class="bg-gray-700 p-4 rounded-lg border-t-4 ${voted?'border-green-500':'border-pink-500'}">
+                    <h4 class="text-xl font-bold mb-3">${c.title}</h4>
+                    ${voted ? `<p class="text-green-400 font-bold">Voted: ${voted}</p>` : 
+                    `<div class="space-y-2">${c.options.map(o => `<button class="btn-vote w-full text-left bg-gray-600 hover:bg-pink-600 p-2 rounded" data-id="${c.id}" data-opt="${escapeHTML(o)}">${o}</button>`).join('')}</div>`}
+                </div>`;
+            }).join('');
+            document.querySelectorAll('.btn-vote').forEach(b => b.onclick = (e) => showConfirm(`Vote for ${e.target.dataset.opt}?`, () => handleVoteSubmission(e.target.dataset.id, e.target.dataset.opt)));
+        }
+
+        async function handleVoteSubmission(cat, opt) {
+            if(studentVotesCache[cat]) return;
+            showLoading("Voting...");
+            try { await addDoc(votesRef(), { studentId: appState.currentUser.id, studentName: appState.currentUser.name, class: appState.currentUser.class||'N/A', category: cat, option: opt, timestamp: serverTimestamp() }); showAlert("Voted!"); }
+            catch(e) { showAlert(e.message); } finally { hideLoading(); }
+        }
+
+        function loadStudentStallList() {
+             const listEl = document.getElementById('studentStallList');
+             const stalls = Object.values(appState.allStallMenus);
+             if (stalls.length === 0) { listEl.innerHTML = '<p class="text-gray-400">No stalls.</p>'; return; }
+             listEl.innerHTML = stalls.map(s => `<div class="bg-gray-800 p-4 rounded-lg"><h4 class="text-xl font-semibold text-blue-300">${s.name}</h4><div class="mt-2 space-y-1">${renderMenuList(s.menu, null, false)}</div></div>`).join('');
+        }
+
+        function loadStudentTransactionHistory() {
+             currentUnsubscribes.push(onSnapshot(query(transactionsRef(), where('studentId', '==', appState.currentUser.id)), s => {
+                 document.getElementById('studentTransactionList').innerHTML = s.empty ? '<p class="text-gray-400">No history.</p>' : s.docs.map(d => {
+                     const tx = d.data(); const time = tx.timestamp ? new Date(tx.timestamp.seconds*1000).toLocaleString() : '...';
+                     if(tx.type === 'purchase') return `<div class="bg-gray-700 p-3 rounded-lg"><p class="font-semibold">Paid ${tx.stallName}</p><div class="flex justify-between"><span class="text-red-400">- ₹${tx.amount.toFixed(2)}</span><span class="text-xs text-gray-400">${time}</span></div></div>`;
+                     else if(tx.type === 'recharge') return `<div class="bg-gray-700 p-3 rounded-lg"><p class="font-semibold">Recharge</p><div class="flex justify-between"><span class="text-green-400">+ ₹${tx.amount.toFixed(2)}</span><span class="text-xs text-gray-400">${time}</span></div></div>`;
+                     return '';
+                 }).reverse().join('');
+             }));
+        }
+
+        // --- STALL LOGIC ---
+        function attachStallDashboardListeners() {
+             document.getElementById('btnStallLogout').onclick = logout;
+             document.getElementById('btnStallBack').onclick = logout;
+             document.getElementById('btnStallScanToPay').onclick = startStallPaymentScan;
+             document.getElementById('btnStallRefresh').onclick = refreshStallData;
+             const tabs = document.querySelectorAll('#stallDashboardView .stall-tab');
+             tabs.forEach(tab => tab.onclick = () => {
+                 tabs.forEach(t => { t.classList.replace('bg-blue-600', 'bg-gray-700'); t.classList.add('text-gray-300'); });
+                 document.querySelectorAll('#stallDashboardView .stall-tab-panel').forEach(p => p.classList.add('hidden'));
+                 tab.classList.replace('bg-gray-700', 'bg-blue-600'); tab.classList.remove('text-gray-300');
+                 document.getElementById(tab.dataset.target).classList.remove('hidden');
+             });
+        }
+        function loadStallDashboard() {
+            if (!appState.currentUser) { logout(); return; }
+            showView('stallDashboard');
+            document.querySelector('[data-target="stall-panel-sales"]').click();
+            document.getElementById('stallName').textContent = appState.currentUser.name;
+            currentUnsubscribes.push(onSnapshot(doc(stallsRef(), appState.currentUser.id), s => {
+                if(s.exists()) { document.getElementById('stallMenuList').innerHTML = renderMenuList(s.data().menu, null, false); appState.currentUser.menu = s.data().menu; } else logout();
+            }));
+            currentUnsubscribes.push(onSnapshot(query(transactionsRef(), where('stallId', '==', appState.currentUser.id)), s => {
+                let total = 0;
+                document.getElementById('stallSaleList').innerHTML = s.empty ? '<p>No sales.</p>' : s.docs.map(d => {
+                    total += d.data().amount;
+                    return `<div class="bg-gray-700 p-3 rounded"><p>Sale to ${d.data().studentName}</p><span class="text-green-400">+ ₹${d.data().amount.toFixed(2)}</span></div>`;
+                }).reverse().join('');
+                document.getElementById('stallTotalSales').textContent = `₹${total.toFixed(2)}`;
+            }));
+            document.getElementById('stallEventInfo').innerHTML = formatEventInfo(appState.eventInfo);
+        }
+
+        // --- STALL PAYMENT ---
+        function attachStallPaymentListeners() {
+            document.getElementById('btnStallPaymentCancel').onclick = () => loadStallDashboard();
+            document.getElementById('btnStallConfirmPayment').onclick = processPayment;
+        }
+        function startStallPaymentScan() {
+             showView('stallPayment'); appState.scannedStudentId = null; appState.stallCart = {};
+             document.getElementById('stallPaymentDetails').classList.add('hidden'); document.getElementById('stall-qr-reader-container').classList.remove('hidden'); document.getElementById('btnStallConfirmPayment').classList.add('hidden');
+             if(!stallQrScanner) stallQrScanner = new Html5Qrcode("stall-qr-reader");
+             stallQrScanner.start({ facingMode: "environment" }, { fps: 10, qrbox: 250 }, async (text) => {
+                 stopAllScanners(); showLoading('Fetching...');
+                 try {
+                     const docSnap = await getDoc(doc(usersRef(), text));
+                     if(!docSnap.exists() || docSnap.data().role !== 'student') throw new Error('Invalid student.');
+                     appState.scannedStudentId = text; appState.scannedStudentName = docSnap.data().name;
+                     document.getElementById('stallPaymentStudentName').textContent = docSnap.data().name;
+                     document.getElementById('stallPaymentStudentBalance').textContent = `₹${docSnap.data().balance.toFixed(2)}`;
+                     document.getElementById('stall-qr-reader-container').classList.add('hidden');
+                     document.getElementById('stallPaymentDetails').classList.remove('hidden');
+                     document.getElementById('btnStallConfirmPayment').classList.remove('hidden');
+                     buildCartUI(docSnap.data().balance);
+                 } catch(e) { showAlert(e.message); loadStallDashboard(); } finally { hideLoading(); }
+             }, ()=>{});
+        }
+        function buildCartUI(bal) {
+            const el = document.getElementById('stallCart');
+            const menu = appState.currentUser.menu || [];
+            if(menu.length === 0) { el.innerHTML = '<p>No menu.</p>'; document.getElementById('btnStallConfirmPayment').classList.add('hidden'); return; }
+            el.innerHTML = menu.map(i => `
+                <div class="bg-gray-700 p-3 rounded flex justify-between items-center">
+                    <div><p>${i.name}</p><p class="text-blue-300">₹${i.price}</p></div>
+                    <div class="flex items-center space-x-3"><button class="btn-cart bg-red-600 w-8 h-8 rounded-full" onclick="updateCart('${i.id}',false,${bal})">-</button><span id="qty-${i.id}">0</span><button class="btn-cart bg-green-600 w-8 h-8 rounded-full" onclick="updateCart('${i.id}',true,${bal})">+</button></div>
+                </div>`).join('');
+            updateCartTotal(bal);
+        }
+        window.updateCart = function(id, inc, bal) {
+             const qty = (appState.stallCart[id]||0) + (inc ? 1 : -1);
+             const item = appState.currentUser.menu.find(i=>i.id===id);
+             if(inc && qty > (item.stock||0)) { showAlert("Out of stock"); return; }
+             if(qty >= 0) { appState.stallCart[id] = qty; document.getElementById(`qty-${id}`).textContent = qty; updateCartTotal(bal); }
+        }
+        function updateCartTotal(bal) {
+            let total = 0;
+            appState.currentUser.menu.forEach(i => total += (appState.stallCart[i.id]||0) * i.price);
+            document.getElementById('stallCartTotal').textContent = `₹${total.toFixed(2)}`;
+            const btn = document.getElementById('btnStallConfirmPayment');
+            if(total > bal || total === 0) { btn.disabled = true; btn.classList.add('opacity-50'); }
+            else { btn.disabled = false; btn.classList.remove('opacity-50'); }
+        }
+        async function processPayment() {
+             if(!appState.scannedStudentId) return;
+             showLoading("Processing...");
+             try {
+                 let total = 0; const items = []; const stockUpdates = [];
+                 appState.currentUser.menu.forEach(i => {
+                     const q = appState.stallCart[i.id] || 0;
+                     if(q > 0) { total += i.price * q; items.push({id:i.id, name:i.name, price:i.price, quantity:q}); stockUpdates.push({id:i.id, q}); }
+                 });
+                 await runTransaction(db, async (tx) => {
+                     const sRef = doc(usersRef(), appState.scannedStudentId);
+                     const stRef = doc(stallsRef(), appState.currentUser.id);
+                     const sDoc = await tx.get(sRef); const stDoc = await tx.get(stRef);
+                     if(sDoc.data().balance < total) throw new Error("Low balance.");
+                     const menu = stDoc.data().menu;
+                     stockUpdates.forEach(u => {
+                         const idx = menu.findIndex(m => m.id === u.id);
+                         if(menu[idx].stock < u.q) throw new Error("Stock changed.");
+                         menu[idx].stock -= u.q;
+                     });
+                     tx.update(sRef, { balance: increment(-total) });
+                     tx.update(stRef, { menu });
+                     tx.set(doc(transactionsRef()), { studentId: appState.scannedStudentId, studentName: appState.scannedStudentName, stallId: appState.currentUser.id, stallName: appState.currentUser.name, amount: total, items, type: 'purchase', timestamp: serverTimestamp() });
+                 });
+                 showAlert("Paid!"); loadStallDashboard();
+             } catch(e) { showAlert(e.message); } finally { hideLoading(); }
+        }
+
+        // --- ADMIN RECHARGE ---
+        function attachAdminRechargeListeners() {
+            document.getElementById('btnAdminRechargeCancel').onclick = () => loadAdminDashboard(appState.currentUser.role);
+            document.getElementById('btnAdminConfirmRecharge').onclick = () => _processBalanceChange('recharge', 1);
+            document.getElementById('btnAdminConfirmCashOut').onclick = () => _processBalanceChange('cash_out', -1);
+        }
+        function startAdminRechargeScan() {
+             showView('adminRecharge'); appState.scannedStudentId=null;
+             document.getElementById('adminRechargeDetails').classList.add('hidden');
+             document.getElementById('admin-recharge-qr-reader-container').classList.remove('hidden');
+             document.getElementById('btnAdminConfirmRecharge').classList.add('hidden');
+             document.getElementById('btnAdminConfirmCashOut').classList.add('hidden');
+             document.getElementById('adminRechargeAmount').value = '';
+             if(!adminRechargeQrScanner) adminRechargeQrScanner = new Html5Qrcode("admin-recharge-qr-reader");
+             adminRechargeQrScanner.start({facingMode:"environment"},{fps:10,qrbox:250}, async (text)=>{
+                 stopAllScanners(); showLoading('Fetching...');
+                 try {
+                     const d = await getDoc(doc(usersRef(),text));
+                     if(!d.exists() || d.data().role !== 'student') throw new Error('Invalid.');
+                     appState.scannedStudentId = text; appState.scannedStudentName = d.data().name;
+                     document.getElementById('adminRechargeStudentName').textContent = d.data().name;
+                     document.getElementById('adminRechargeStudentBalance').textContent = `₹${d.data().balance.toFixed(2)}`;
+                     document.getElementById('admin-recharge-qr-reader-container').classList.add('hidden');
+                     document.getElementById('adminRechargeDetails').classList.remove('hidden');
+                     document.getElementById('btnAdminConfirmRecharge').classList.remove('hidden');
+                     document.getElementById('btnAdminConfirmCashOut').classList.remove('hidden');
+                 } catch(e){ showAlert(e.message); loadAdminDashboard(appState.currentUser.role); } finally { hideLoading(); }
+             }, ()=>{}).catch(()=>{});
+        }
+        async function _processBalanceChange(type, sign) {
+             const amt = parseFloat(document.getElementById('adminRechargeAmount').value);
+             if(!amt || amt<=0) return showAlert("Invalid amount.");
+             showLoading("Processing...");
+             try {
+                 await runTransaction(db, async tx => {
+                     const ref = doc(usersRef(), appState.scannedStudentId);
+                     const d = await tx.get(ref);
+                     if(sign === -1 && d.data().balance < amt) throw new Error("Low balance.");
+                     tx.update(ref, { balance: increment(amt * sign) });
+                     tx.set(doc(transactionsRef()), { studentId: appState.scannedStudentId, studentName: appState.scannedStudentName, amount: amt, type, adminName: appState.currentUser.id, timestamp: serverTimestamp() });
+                 });
+                 showAlert("Done!"); loadAdminDashboard(appState.currentUser.role);
+             } catch(e) { showAlert(e.message); } finally { hideLoading(); }
+        }
+
+        // --- BULK IMPORT ---
+        async function createStudentInFirestore(name, className) {
+             const classesSnap = await getDoc(classesRef());
+             const classNames = (classesSnap.exists() && classesSnap.data().classNames) ? classesSnap.data().classNames : [];
+             if (!classNames.includes(className)) await setDoc(classesRef(), { classNames: arrayUnion(className) }, { merge: true });
+             const newUser = { name, role: 'student', balance: 0, class: className, createdAt: serverTimestamp() };
+             const newDocRef = await addDoc(usersRef(), newUser);
+             await updateDoc(newDocRef, { userId: newDocRef.id });
+             return newDocRef.id;
+        }
+        async function processBulkImport(students) {
+            let success = 0, failed = 0;
+            for (let i = 0; i < students.length; i++) {
+                try { await createStudentInFirestore(students[i].name, students[i].class); success++; } catch (e) { failed++; }
+                if ((i + 1) % 10 === 0) showLoading(`Importing... ${i + 1} / ${students.length}`);
+            }
+            return { success, failed };
+        }
+        function parseCSV(csvText) {
+            const students = [];
+            csvText.split('\n').forEach(line => {
+                const trimmed = line.trim();
+                const lastComma = trimmed.lastIndexOf(',');
+                if (lastComma > -1) {
+                    const name = trimmed.substring(0, lastComma).trim();
+                    const className = trimmed.substring(lastComma + 1).trim();
+                    if (name && className && name.toLowerCase() !== "name") students.push({ name, class: className });
+                }
+            });
+            return students;
+        }
+        async function handleBulkImport() {
+            const fileInput = document.getElementById('adminStudentBulkUpload');
+            if (!fileInput.files.length) return showAlert("Select CSV.");
+            showLoading("Reading...");
+            const reader = new FileReader();
+            reader.onload = async (e) => {
+                const students = parseCSV(e.target.result);
+                if (students.length === 0) { hideLoading(); return showAlert("No valid data."); }
+                showLoading(`Importing ${students.length}...`);
+                const res = await processBulkImport(students);
+                hideLoading();
+                showAlert(`Done: ${res.success} success, ${res.failed} failed.`);
+                fileInput.value = '';
+            };
+            reader.readAsText(fileInput.files[0]);
+        }
+
+    </script>
+
+    <style>
+        .spinner { border-top-color: #3498db; animation: spin 1s linear infinite; }
+        @keyframes spin { to { transform: rotate(360deg); } }
+        @media print {
+            body * { visibility: hidden; } .print-this-one, .print-this-one * { visibility: visible; }
+            .print-this-one { position: absolute; left: 0; top: 0; width: 100%; max-width: 100%; margin: 0; padding: 0; border: none !important; box-shadow: none !important; background-color: white !important; }
+            .print-this-one div[id^="qr-code-inner-"], .print-this-one #studentPassQR { background-color: white !important; }
+            .print-this-one, .print-this-one * { color: #000 !important; background-color: white !important; }
+            .print-hide { display: none !important; }
+        }
+        .event-info-content { white-space: pre-wrap; word-wrap: break-word; }
+    </style>
+</head>
+<body class="bg-gray-900 text-white font-sans antialiased">
+
+    <!-- Main Container --><div class="container mx-auto p-4 max-w-lg min-h-screen pb-16">
+
+        <!-- VIEW: Home --><div id="homeView" class="">
+            <header class="text-center my-12"> <h1 class="text-4xl font-bold text-blue-400 mb-2">Smart QR Event Wallet</h1> <p class="text-lg text-gray-300">Udaya Public School - Annual Fest 2025-26</p> </header>
+            <main class="space-y-6"> <button id="btnAdminLogin" class="w-full bg-red-600 hover:bg-red-700 text-white font-bold py-4 px-6 rounded-lg shadow-lg text-lg transition-all">Admin Login</button> <button id="btnStallLogin" class="w-full bg-green-600 hover:bg-green-700 text-white font-bold py-4 px-6 rounded-lg shadow-lg text-lg transition-all">Stall Login (Scan QR)</button> <button id="btnStudentLogin" class="w-full bg-blue-600 hover:bg-blue-700 text-white font-bold py-4 px-6 rounded-lg shadow-lg text-lg transition-all">Student Login (Scan QR)</button> </main>
+        </div>
+
+        <!-- VIEW: Admin Login --><div id="adminLoginView" class="hidden">
+            <header class="my-8"> <button id="btnAdminLoginBack" class="text-blue-400 hover:text-blue-300">&larr; Back to Home</button> <h1 class="text-3xl font-bold text-center text-red-400 mt-4">Admin Login</h1> </header>
+            <main class="space-y-4 bg-gray-800 p-6 rounded-lg shadow-xl"> 
+                <div> <label class="block text-sm font-medium text-gray-300 mb-1">Username</label> <input type="text" id="adminUsername" class="w-full bg-gray-700 text-white border border-gray-600 rounded-lg p-3" placeholder="admin"> </div> 
+                <div> <label class="block text-sm font-medium text-gray-300 mb-1">Password</label> <input type="password" id="adminPassword" class="w-full bg-gray-700 text-white border border-gray-600 rounded-lg p-3" placeholder="••••••••"> </div> 
+                <button id="btnAdminLoginSubmit" class="w-full bg-red-600 hover:bg-red-700 text-white font-bold py-3 px-4 rounded-lg shadow-lg transition-all"> Login </button> 
+            </main>
+        </div>
+
+        <!-- VIEW: Admin Dashboard --><div id="adminDashboardView" class="hidden">
+            <header class="my-8 flex justify-between items-center"> 
+                <div> <h1 class="text-3xl font-bold text-red-400">Admin Dashboard</h1> <p class="text-sm text-gray-400">Udaya Public School</p> </div> 
+                <div class="flex space-x-3"> <button id="btnAdminRefresh" class="bg-blue-600 hover:bg-blue-700 text-white font-medium py-2 px-4 rounded-lg text-sm transition-all self-start">Refresh Data</button> <button id="btnAdminLogout" class="bg-gray-700 hover:bg-gray-600 text-white font-medium py-2 px-4 rounded-lg text-sm transition-all self-start">Logout</button> </div>
+            </header>
+            <div class="mb-4 border-b border-gray-700"> <nav class="flex space-x-1 overflow-x-auto pb-2" aria-label="Tabs"> 
+                <button data-target="panel-students" class="admin-tab bg-blue-600 text-white px-4 py-3 rounded-t-lg font-medium text-sm flex-shrink-0">Students</button> 
+                <button data-target="panel-stalls" class="admin-tab bg-gray-700 text-gray-300 px-4 py-3 rounded-t-lg font-medium text-sm flex-shrink-0">Stalls</button> 
+                <button data-target="panel-classes" class="admin-tab bg-gray-700 text-gray-300 px-4 py-3 rounded-t-lg font-medium text-sm flex-shrink-0">Classes</button> 
+                <button data-target="panel-reports" class="admin-tab bg-gray-700 text-gray-300 px-4 py-3 rounded-t-lg font-medium text-sm flex-shrink-0">Reports</button> 
+                <button data-target="panel-event" class="admin-tab bg-gray-700 text-gray-300 px-4 py-3 rounded-t-lg font-medium text-sm flex-shrink-0">Event</button> 
+                <!-- NEW ADMIN TAB -->
+                <button data-target="panel-admins" class="admin-tab bg-gray-700 text-gray-300 px-4 py-3 rounded-t-lg font-medium text-sm flex-shrink-0">Admins</button> 
+            </nav> </div>
+            <main class="space-y-6">
+                <!-- Panel 1: Students -->
+                <div id="panel-students" class="admin-tab-panel space-y-6">
+                    <section class="bg-gray-800 p-6 rounded-lg shadow-xl"> <h2 class="text-2xl font-semibold mb-4 text-blue-300">Generate Student</h2> <div class="space-y-4"> <input type="text" id="adminStudentName" class="w-full bg-gray-700 text-white border border-gray-600 rounded-lg p-3" placeholder="Student Name"> <select id="adminStudentClassSelect" class="w-full bg-gray-700 text-white border border-gray-600 rounded-lg p-3"> <option value="">Select a Class</option> </select> <button id="btnAdminGenerateStudent" class="w-full bg-blue-600 hover:bg-blue-700 text-white font-bold py-3 px-4 rounded-lg shadow-lg transition-all"> Generate Student QR </button> <div id="adminStudentQRContainer" class="mt-4"> </div> <button id="btnAdminRechargeStudent" class="w-full bg-green-600 hover:bg-green-700 text-white font-bold py-3 px-4 rounded-lg shadow-lg transition-all mt-4"> Recharge / Refund Student (Scan QR) </button> </div> </section>
+                    <section class="bg-gray-800 p-6 rounded-lg shadow-xl"> <h2 class="text-2xl font-semibold mb-4 text-purple-300">Bulk Import Students</h2> <div class="space-y-4"> <div> <input type="file" id="adminStudentBulkUpload" accept=".csv" class="w-full text-sm text-gray-400 file:bg-purple-600 file:text-white file:rounded-lg file:border-0 file:py-2 file:px-4"> <p class="text-xs text-gray-400 mt-2">Format: Name,Class (no header)</p> </div> <button id="btnAdminBulkImport" class="w-full bg-purple-600 hover:bg-purple-700 text-white font-bold py-3 px-4 rounded-lg shadow-lg"> Start Bulk Import </button> </div> </section>
+                    <section class="bg-gray-800 p-6 rounded-lg shadow-xl"> <h2 class="text-2xl font-semibold mb-4 text-yellow-300">Find Student by Name</h2> <div class="space-y-4"> <input type="text" id="adminSearchStudentName" class="w-full bg-gray-700 text-white border border-gray-600 rounded-lg p-3" placeholder="Enter Full Student Name"> <button id="btnAdminSearchStudent" class="w-full bg-yellow-600 hover:bg-yellow-700 text-white font-bold py-3 px-4 rounded-lg shadow-lg transition-all"> Search Student </button> <div id="adminSearchStudentQRContainer" class="mt-4 hidden"> </div> </div> </section>
+                    <section class="bg-gray-800 p-6 rounded-lg shadow-xl"> <h2 class="text-2xl font-semibold mb-4 text-yellow-300">Find Student QR by Class</h2> <div class="space-y-4"> <div> <label class="block text-sm font-medium text-gray-300 mb-1">Select Class</label> <select id="adminSearchClassSelect" class="w-full bg-gray-700 text-white border border-gray-600 rounded-lg p-3"> <option value="">Select a Class</option> </select> </div> <div id="adminStudentListByClass" class="space-y-2 max-h-60 overflow-y-auto"> </div> <button id="btnDownloadAllPasses" class="w-full bg-purple-600 hover:bg-purple-700 text-white font-bold py-3 px-4 rounded-lg shadow-lg transition-all mt-4 hidden"> Download All Passes for this Class </button> <div id="adminSearchQRContainer" class="mt-4 hidden"> </div> </div> </section>
+                    <section class="bg-gray-800 p-6 rounded-lg shadow-xl"> <h2 class="text-2xl font-semibold mb-4">Current Students</h2> <div id="adminStudentList" class="space-y-2 max-h-60 overflow-y-auto"> </div> </section>
+                </div>
+                <!-- Panel 2: Stalls -->
+                <div id="panel-stalls" class="admin-tab-panel hidden space-y-6">
+                    <section class="bg-gray-800 p-6 rounded-lg shadow-xl"> <h2 class="text-2xl font-semibold mb-4 text-green-300">Generate Stall</h2> <div class="space-y-4"> <input type="text" id="adminStallName" class="w-full bg-gray-700 text-white border border-gray-600 rounded-lg p-3" placeholder="Stall Name"> <button id="btnAdminGenerateStall" class="w-full bg-green-600 hover:bg-green-700 text-white font-bold py-3 px-4 rounded-lg shadow-lg"> Generate Stall QR </button> <div id="adminStallQRContainer" class="mt-4"> </div> </section>
+                    <section class="bg-gray-800 p-6 rounded-lg shadow-xl"> <h2 class="text-2xl font-semibold mb-4 text-purple-300">Bulk Download Stall Passes</h2> <button id="btnDownloadAllStallPasses" class="w-full bg-purple-600 hover:bg-purple-700 text-white font-bold py-3 px-4 rounded-lg shadow-lg transition-all hidden"> Download All Stall Passes </button> </section>
+                    <section class="bg-gray-800 p-6 rounded-lg shadow-xl"> <h2 class="text-2xl font-semibold mb-4 text-yellow-300">Find Stall QR</h2> <div class="space-y-4"> <input type="text" id="adminSearchStallName" class="w-full bg-gray-700 text-white border border-gray-600 rounded-lg p-3" placeholder="Enter Full Stall Name"> <button id="btnAdminSearchStall" class="w-full bg-yellow-600 hover:bg-yellow-700 text-white font-bold py-3 px-4 rounded-lg shadow-lg"> Search </button> <div id="adminSearchStallQRContainer" class="mt-4 hidden"> </div> </section>
+                    <section class="bg-gray-800 p-6 rounded-lg shadow-xl"> <h2 class="text-2xl font-semibold mb-4 text-green-300">Add Menu Item</h2> <div class="space-y-4"> <div><label class="block text-sm font-medium text-gray-300 mb-1">Select Stall</label><select id="adminStallSelect" class="w-full bg-gray-700 text-white border border-gray-600 rounded-lg p-3"></select></div> <input type="text" id="adminItemName" class="w-full bg-gray-700 text-white border border-gray-600 rounded-lg p-3" placeholder="Item Name"> <input type="number" id="adminItemPrice" class="w-full bg-gray-700 text-white border border-gray-600 rounded-lg p-3" placeholder="Item Price"> <input type="number" id="adminItemStock" class="w-full bg-gray-700 text-white border border-gray-600 rounded-lg p-3" placeholder="Initial Stock" min="0"> <button id="btnAdminAddMenuItem" class="w-full bg-green-600 hover:bg-green-700 text-white font-bold py-3 px-4 rounded-lg shadow-lg">Add Item</button> </div> </section>
+                    <section> <h2 class="text-2xl font-semibold mb-4">Current Stalls & Menus</h2> <div id="adminStallMenuList" class="space-y-4"> </div> </section>
+                </div>
+                <!-- Panel 3: Classes -->
+                <div id="panel-classes" class="admin-tab-panel hidden space-y-6">
+                    <section class="bg-gray-800 p-6 rounded-lg shadow-xl"> <h2 class="text-2xl font-semibold mb-4 text-purple-300">Add New Class</h2> <div class="space-y-4"> <input type="text" id="adminClassName" class="w-full bg-gray-700 text-white border border-gray-600 rounded-lg p-3" placeholder="Class Name"> <button id="btnAdminAddClass" class="w-full bg-purple-600 hover:bg-purple-700 text-white font-bold py-3 px-4 rounded-lg shadow-lg"> Add Class </button> </div> </section>
+                    <section> <h2 class="text-2xl font-semibold mb-4">Current Classes</h2> <div id="adminClassList" class="space-y-3"> </div> </section>
+                </div>
+                <!-- Panel 4: Reports -->
+                <div id="panel-reports" class="admin-tab-panel hidden space-y-6">
+                    <section class="bg-gray-800 p-6 rounded-lg shadow-xl space-y-4"> <h2 class="text-2xl font-semibold mb-4 text-yellow-300">Event Financials</h2> <div class="flex justify-between bg-gray-700 p-4 rounded-lg"> <span>Total Recharged:</span> <span id="adminTotalRecharged" class="text-lg font-bold text-green-400">₹0.00</span> </div> <div class="flex justify-between bg-gray-700 p-4 rounded-lg"> <span>Total Sales:</span> <span id="adminTotalSales" class="text-lg font-bold text-red-400">₹0.00</span> </div> <div class="flex justify-between bg-gray-700 p-4 rounded-lg"> <span>Total Refunded:</span> <span id="adminTotalRefunded" class="text-lg font-bold text-yellow-400">₹0.00</span> </div> <div class="flex justify-between bg-gray-700 p-4 rounded-lg"> <span>Outstanding:</span> <span id="adminOutstandingBalance" class="text-lg font-bold text-blue-400">₹0.00</span> </div> <div class="grid grid-cols-2 gap-4"> <div class="bg-gray-700 p-4 rounded-lg text-center"> <span class="text-sm text-gray-400">Total Tx</span> <span id="adminTotalTransactions" class="text-2xl font-bold block">0</span> </div> <div class="bg-gray-700 p-4 rounded-lg text-center"> <span class="text-sm text-gray-400">Avg. Purchase</span> <span id="adminAvgPurchaseValue" class="text-2xl font-bold block">₹0.00</span> </div> </div> </section>
+                    <section class="bg-gray-800 p-6 rounded-lg shadow-xl"> <h3 class="text-xl font-semibold mb-2">Sales per Stall</h3> <div id="adminStallSalesSummary" class="space-y-2 max-h-60 overflow-y-auto"> </div> </section>
+                    <section class="bg-gray-800 p-6 rounded-lg shadow-xl"> <h3 class="text-xl font-semibold mb-2">Top-Selling Items</h3> <div id="adminTopItemsList" class="space-y-2 max-h-60 overflow-y-auto"> </div> </section> 
+                    <section class="bg-gray-800 p-6 rounded-lg shadow-xl"> <h3 class="text-xl font-semibold mb-2">Spending by Class</h3> <div id="adminClassSpendingSummary" class="space-y-2 max-h-60 overflow-y-auto"> </div> </section>
+                    <section class="bg-gray-800 p-6 rounded-lg shadow-xl"> <h2 class="text-2xl font-semibold mb-4 text-pink-300">Voting Results</h2> <div id="adminVotingResults" class="space-y-4"> <p class="text-gray-400">Loading...</p> </div> </section>
+                    <section class="flex justify-between items-center mb-4"> <h2 class="text-2xl font-semibold text-yellow-300">Transactions</h2> <button id="btnAdminRefreshReports" class="bg-yellow-600 hover:bg-yellow-700 text-white font-bold py-2 px-4 rounded-lg text-sm">Refresh</button> </section> 
+                    <section> <div id="adminTransactionList" class="space-y-3 max-h-96 overflow-y-auto"> </div> <button id="btnExportCSV" class="w-full bg-blue-600 hover:bg-blue-700 text-white font-bold py-3 px-4 rounded-lg shadow-lg mt-4"> Export CSV </button> </section>
+                </div>
+                <!-- Panel 5: Event -->
+                <div id="panel-event" class="admin-tab-panel hidden space-y-6">
+                    <section class="bg-gray-800 p-6 rounded-lg shadow-xl"> <h2 class="text-2xl font-semibold mb-4 text-green-300">Global Config</h2> <div class="space-y-4"> <div><label class="block text-sm text-gray-300">School Name</label><input type="text" id="adminSchoolNameInput" class="w-full bg-gray-700 text-white rounded p-3"></div> <div><label class="block text-sm text-gray-300">School Address</label><input type="text" id="adminSchoolAddressInput" class="w-full bg-gray-700 text-white rounded p-3"></div> <div><label class="block text-sm text-gray-300">Event Name</label><input type="text" id="adminEventNameInput" class="w-full bg-gray-700 text-white rounded p-3"></div> <div><label class="block text-sm text-gray-300">Event Date</label><input type="text" id="adminEventDateInput" class="w-full bg-gray-700 text-white rounded p-3"></div> <button id="btnAdminSaveGlobalConfig" class="w-full bg-green-600 hover:bg-green-700 font-bold py-3 rounded">Save</button> </div> </section>
+                    <section class="bg-gray-800 p-6 rounded-lg shadow-xl"> <h2 class="text-2xl font-semibold mb-4 text-indigo-300">Event Info</h2> <div class="space-y-4"> <textarea id="adminEventInfoTextarea" rows="10" class="w-full bg-gray-700 text-white border border-gray-600 rounded-lg p-3"></textarea> <button id="btnAdminSaveEventInfo" class="w-full bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-3 px-4 rounded-lg shadow-lg"> Save </button> </div> </section>
+                    <section class="bg-gray-800 p-6 rounded-lg shadow-xl"> <h2 class="text-2xl font-semibold mb-4 text-pink-300">Manage Voting</h2> <div class="space-y-4 mb-6 p-4 bg-gray-700 rounded-lg"> <input type="text" id="adminVotingCategoryTitle" class="w-full bg-gray-600 text-white rounded p-3" placeholder="Category Title"> <textarea id="adminVotingCategoryOptions" rows="3" class="w-full bg-gray-600 text-white rounded p-3" placeholder="Options (one per line)"></textarea> <button id="btnAdminAddVotingCategory" class="w-full bg-pink-600 hover:bg-pink-700 font-bold py-3 rounded">Add Category</button> </div> <div id="adminVotingCategoriesList" class="space-y-3"></div> </section>
+                </div>
+                <!-- Panel 6: Admins (NEW) -->
+                <div id="panel-admins" class="admin-tab-panel hidden space-y-6">
+                    <section class="bg-gray-800 p-6 rounded-lg shadow-xl">
+                        <h2 class="text-2xl font-semibold mb-4 text-red-300">Add Sub-Admin</h2>
+                        <div class="space-y-4">
+                            <div><label class="block text-sm text-gray-300">Username</label><input type="text" id="newAdminUsername" class="w-full bg-gray-700 text-white rounded p-3"></div>
+                            <div><label class="block text-sm text-gray-300">Password</label><input type="text" id="newAdminPassword" class="w-full bg-gray-700 text-white rounded p-3"></div>
+                            <button id="btnAddSubAdmin" class="w-full bg-red-600 hover:bg-red-700 font-bold py-3 rounded">Add Sub-Admin</button>
+                        </div>
+                    </section>
+                    <section class="bg-gray-800 p-6 rounded-lg shadow-xl">
+                        <h2 class="text-2xl font-semibold mb-4 text-white">Existing Admins</h2>
+                        <div id="adminAccountsList" class="space-y-3"></div>
+                    </section>
+                </div>
+            </main>
+        </div>
+
+        <!-- VIEW: Scanner --><div id="scannerView" class="hidden"> <header class="my-8"> <h1 id="scannerTitle" class="text-3xl font-bold text-center text-yellow-300">Scan QR Code</h1> </header> <main class="space-y-4"> <div id="qr-reader" class="w-full rounded-lg overflow-hidden border-4 border-gray-700"></div> <button id="btnCancelScan" class="w-full bg-gray-700 hover:bg-gray-600 text-white font-bold py-3 px-4 rounded-lg shadow-lg"> Cancel </button> </main> </div>
+
+        <!-- VIEW: Student Dashboard --><div id="studentDashboardView" class="hidden"> <header class="my-8"> <button id="btnStudentBack" class="text-blue-400 hover:text-blue-300 mb-4">&larr; Logout</button> <div class="flex justify-between items-start"> <div> <h1 class="text-3xl font-bold text-blue-400">Welcome, <span id="studentName"></span></h1> <p class="text-sm text-gray-400">Udaya Public School</p> </div> <div class="flex space-x-3"> <button id="btnStudentRefresh" class="bg-blue-600 hover:bg-blue-700 text-white font-medium py-2 px-4 rounded text-sm">Refresh</button> <button id="btnStudentLogout" class="bg-gray-700 hover:bg-gray-600 text-white font-medium py-2 px-4 rounded text-sm">Logout</button> </div> </div> <div class="mt-4"> <p id="studentIdDisplay" class="text-sm text-gray-400"></p> <p class="text-lg text-gray-300 mt-4">Balance:</p> <p id="studentBalance" class="text-5xl font-extrabold text-green-400">₹0.00</p> </div> </header> <div class="mb-4 border-b border-gray-700"> <nav class="flex space-x-1 overflow-x-auto pb-2"> <button data-target="student-panel-wallet" class="student-tab bg-blue-600 text-white px-4 py-3 rounded-t-lg font-medium text-sm flex-shrink-0">Wallet</button> <button data-target="student-panel-stalls" class="student-tab bg-gray-700 text-gray-300 px-4 py-3 rounded-t-lg font-medium text-sm flex-shrink-0">Stalls</button> <button data-target="student-panel-event" class="student-tab bg-gray-700 text-gray-300 px-4 py-3 rounded-t-lg font-medium text-sm flex-shrink-0">Info</button> <button data-target="student-panel-voting" class="student-tab bg-gray-700 text-gray-300 px-4 py-3 rounded-t-lg font-medium text-sm flex-shrink-0">Vote</button> </nav> </div> <main class="space-y-8"> <div id="student-panel-wallet" class="student-tab-panel space-y-8"> <section class="bg-gray-800 p-6 rounded-lg shadow-xl space-y-4"> <h2 class="text-2xl font-semibold mb-4 text-blue-300">My Entry Pass</h2> <div id="student-printable-pass" class="printable-area bg-white text-black p-6 rounded-lg shadow-lg max-w-xs mx-auto border-4 border-blue-600"> <div class="text-center border-b pb-4 border-gray-300"> <h3 class="text-xl font-bold text-gray-800">Udaya Public School</h3> </div> <div class="my-4 text-center"> <p class="text-2xl font-bold text-blue-600">ENTRY PASS</p> </div> <div class="my-4 text-center"> <p id="studentPassName" class="text-lg font-bold text-black"></p> <p class="text-base text-gray-700">Class: <span id="studentPassClass"></span></p> </div> <div id="studentPassQR" class="flex justify-center p-4 bg-white rounded-lg"> </div> </div> <div class="flex space-x-2 mt-4 max-w-xs mx-auto print-hide"> <button id="btnStudentPrintPass" class="w-full bg-blue-600 hover:bg-blue-700 text-white font-bold py-2 px-4 rounded-lg">Print</button> <button id="btnStudentDownloadQR" class="w-full bg-gray-600 hover:bg-gray-700 text-white font-bold py-2 px-4 rounded-lg">Download</button> </div> </section> <section> <h2 class="text-2xl font-semibold mb-4">Transactions</h2> <div id="studentTransactionList" class="space-y-3 max-h-96 overflow-y-auto"> </div> </section> </div> <div id="student-panel-stalls" class="student-tab-panel hidden space-y-8"> <section> <h2 class="text-2xl font-semibold mb-4">Stalls & Prices</h2> <div id="studentStallList" class="space-y-4"> </div> </section> </div> <div id="student-panel-event" class="student-tab-panel hidden space-y-8"> <section class="bg-gray-800 p-6 rounded-lg shadow-xl"> <h2 class="text-2xl font-semibold mb-4 text-indigo-300">Event Information</h2> <div id="studentEventInfo" class="text-gray-200 leading-relaxed event-info-content"> </div> </section> </div> <div id="student-panel-voting" class="student-tab-panel hidden space-y-8"> <section class="bg-gray-800 p-6 rounded-lg shadow-xl"> <h2 class="text-2xl font-semibold mb-4 text-pink-300">Vote</h2> <div id="votingCategoriesList" class="space-y-6"> </div> </section> </div> </main> </div>
+
+        <!-- VIEW: Stall Dashboard --><div id="stallDashboardView" class="hidden"> <header class="my-8"> <button id="btnStallBack" class="text-blue-400 hover:text-blue-300 mb-4">&larr; Logout</button> <div class="flex justify-between items-start"> <div> <h1 class="text-3xl font-bold text-green-400"><span id="stallName"></span></h1> </div> <div class="flex space-x-3"> <button id="btnStallRefresh" class="bg-blue-600 hover:bg-blue-700 text-white font-medium py-2 px-4 rounded text-sm">Refresh</button> <button id="btnStallLogout" class="bg-gray-700 hover:bg-gray-600 text-white font-medium py-2 px-4 rounded text-sm">Logout</button> </div> </div> <div class="mt-4"> <p class="text-lg text-gray-300">Sales:</p> <p id="stallTotalSales" class="text-5xl font-extrabold text-white">₹0.00</p> </div> </header> <div class="mb-4 border-b border-gray-700"> <nav class="flex space-x-1"> <button data-target="stall-panel-sales" class="stall-tab bg-blue-600 text-white px-4 py-3 rounded-t-lg font-medium text-sm">Sales</button> <button data-target="stall-panel-menu" class="stall-tab bg-gray-700 text-gray-300 px-4 py-3 rounded-t-lg font-medium text-sm">Menu</button> <button data-target="stall-panel-event" class="stall-tab bg-gray-700 text-gray-300 px-4 py-3 rounded-t-lg font-medium text-sm">Info</button> </nav> </div> <main class="space-y-8"> <div id="stall-panel-sales" class="stall-tab-panel space-y-8"> <section><button id="btnStallScanToPay" class="w-full bg-blue-600 hover:bg-blue-700 text-white font-bold py-6 px-6 rounded-lg shadow-lg text-2xl transition-all">Scan Student QR</button></section> <section> <h2 class="text-2xl font-semibold mb-4">History</h2> <div id="stallSaleList" class="space-y-3 max-h-96 overflow-y-auto"> </div> </section> </div> <div id="stall-panel-menu" class="stall-tab-panel hidden space-y-8"> <section class="bg-gray-800 p-6 rounded-lg shadow-xl"> <h2 class="text-2xl font-semibold mb-4">My Menu</h2> <div id="stallMenuList" class="space-y-2"> </div> </section> </div> <div id="stall-panel-event" class="stall-tab-panel hidden space-y-8"> <section class="bg-gray-800 p-6 rounded-lg shadow-xl"> <h2 class="text-2xl font-semibold mb-4 text-indigo-300">Event Info</h2> <div id="stallEventInfo" class="text-gray-200 leading-relaxed event-info-content"> </div> </section> </div> </main> </div>
+
+        <!-- VIEW: Stall Payment --><div id="stallPaymentView" class="hidden"> <header class="my-8"> <h1 class="text-3xl font-bold text-center text-blue-400">Payment</h1> </header> <main class="space-y-6"> <div id="stall-qr-reader-container"> <p class="text-center text-lg text-yellow-300 mb-4">Scanning...</p> <div id="stall-qr-reader" class="w-full rounded-lg overflow-hidden border-4 border-gray-700"></div> </div> <div id="stallPaymentDetails" class="hidden space-y-6"> <section class="bg-gray-800 p-6 rounded-lg shadow-xl"> <h2 class="text-2xl font-semibold mb-2">Student</h2> <div class="flex justify-between items-center"> <span id="stallPaymentStudentName" class="text-xl"></span> <span id="stallPaymentStudentBalance" class="text-xl font-bold text-green-400"></span> </div> </section> <section class="bg-gray-800 p-6 rounded-lg shadow-xl"> <h2 class="text-2xl font-semibold mb-4">Order</h2> <div id="stallCart" class="space-y-4"> </div> </section> <section class="text-center"> <p class="text-lg text-gray-300">Total:</p> <p id="stallCartTotal" class="text-6xl font-extrabold text-green-400">₹0.00</p> </section> </div> <button id="btnStallConfirmPayment" class="hidden w-full bg-green-600 hover:bg-green-700 text-white font-bold py-4 px-6 rounded-lg shadow-lg text-lg transition-all"> Confirm </button> <button id="btnStallPaymentCancel" class="w-full bg-gray-700 hover:bg-gray-600 text-white font-bold py-3 px-4 rounded-lg shadow-lg transition-all"> Cancel </button> </main> </div>
+
+        <!-- VIEW: Admin Recharge --><div id="adminRechargeView" class="hidden"> <header class="my-8"> <h1 class="text-3xl font-bold text-center text-green-400">Recharge / Cash Out</h1> </header> <main class="space-y-6"> <div id="admin-recharge-qr-reader-container"> <p class="text-center text-lg text-yellow-300 mb-4">Scanning...</p> <div id="admin-recharge-qr-reader" class="w-full rounded-lg overflow-hidden border-4 border-gray-700"></div> </div> <div id="adminRechargeDetails" class="hidden space-y-6"> <section class="bg-gray-800 p-6 rounded-lg shadow-xl"> <h2 class="text-2xl font-semibold mb-2">Student</h2> <div class="flex justify-between items-center"> <span id="adminRechargeStudentName" class="text-xl"></span> <span id="adminRechargeStudentBalance" class="text-xl font-bold text-green-400"></span> </div> </section> <section class="bg-gray-800 p-6 rounded-lg shadow-xl"> <h2 class="text-2xl font-semibold mb-4">Amount</h2> <input type="number" id="adminRechargeAmount" class="w-full bg-gray-700 text-white border border-gray-600 rounded-lg p-3 text-2xl" placeholder="500"> </section> </div> <div class="space-y-4"> <button id="btnAdminConfirmRecharge" class="hidden w-full bg-green-600 hover:bg-green-700 text-white font-bold py-4 px-6 rounded-lg shadow-lg text-lg transition-all"> Recharge </button> <button id="btnAdminConfirmCashOut" class="hidden w-full bg-red-600 hover:bg-red-700 text-white font-bold py-4 px-6 rounded-lg shadow-lg text-lg transition-all"> Cash Out </button> <button id="btnAdminRechargeCancel" class="w-full bg-gray-700 hover:bg-gray-600 text-white font-bold py-3 px-4 rounded-lg shadow-lg transition-all"> Cancel </button> </div> </div>
+
+        <!-- Overlays -->
+        <div id="loadingView" class="hidden fixed inset-0 bg-black bg-opacity-75 flex flex-col items-center justify-center z-50"> <div class="spinner w-16 h-16 border-4 border-gray-600 rounded-full"></div> <p id="loadingMessage" class="text-white text-xl mt-4">Loading...</p> </div>
+        <div id="modal" class="hidden fixed inset-0 bg-black bg-opacity-75 flex items-center justify-center z-50 p-4"> <div class="bg-white text-black p-6 rounded-lg shadow-xl max-w-sm w-full"> <p id="modalMessage" class="text-lg mb-4"></p> <button id="modalButton" class="w-full bg-blue-600 hover:bg-blue-700 text-white font-bold py-2 px-4 rounded-lg"> OK </button> </div> </div>
+        <div id="confirmModal" class="hidden fixed inset-0 bg-black bg-opacity-75 flex items-center justify-center z-50 p-4"> <div class="bg-white text-black p-6 rounded-lg shadow-xl max-w-sm w-full"> <p id="confirmModalMessage" class="text-lg mb-6"></p> <div class="flex space-x-4"> <button id="btnConfirmNo" class="w-full bg-gray-600 hover:bg-gray-700 text-white font-bold py-2 px-4 rounded-lg"> Cancel </button> <button id="btnConfirmYes" class="w-full bg-red-600 hover:bg-red-700 text-white font-bold py-2 px-4 rounded-lg"> Yes </button> </div> </div> </div>
+        
+        <!-- Edit Modals -->
+        <div id="editItemModal" class="hidden fixed inset-0 bg-black bg-opacity-75 flex items-center justify-center z-50 p-4"> <div class="bg-white text-black p-6 rounded-lg shadow-xl max-w-sm w-full"> <h3 class="text-xl font-semibold mb-4">Edit Item</h3> <div class="space-y-4"> <div> <label class="block text-sm">Name</label> <input type="text" id="editItemNameInput" class="w-full bg-gray-100 text-black border rounded p-3"> </div> <div> <label class="block text-sm">Price</label> <input type="number" id="editItemPriceInput" class="w-full bg-gray-100 text-black border rounded p-3"> </div> <input type="hidden" id="editItemId"> <input type="hidden" id="editItemStallId"> </div> <div class="flex space-x-4 mt-6"> <button id="btnCancelItemEdit" class="w-full bg-gray-600 text-white font-bold py-2 px-4 rounded">Cancel</button> <button id="btnSaveItemChanges" class="w-full bg-blue-600 text-white font-bold py-2 px-4 rounded">Save</button> </div> </div> </div>
+        <div id="editVotingOptionsModal" class="hidden fixed inset-0 bg-black bg-opacity-75 flex items-center justify-center z-50 p-4"> <div class="bg-white text-black p-6 rounded-lg shadow-xl max-w-sm w-full"> <h3 class="text-xl font-semibold mb-4">Edit Options: <span id="editVotingCategoryTitleDisplay" class="text-blue-600"></span></h3> <div class="space-y-4"> <label class="block text-sm">Options</label> <textarea id="editVotingOptionsInput" rows="6" class="w-full bg-gray-100 text-black border rounded p-3"></textarea> <input type="hidden" id="editVotingCategoryId"> </div> <div class="flex space-x-4 mt-6"> <button id="btnCancelVotingEdit" class="w-full bg-gray-600 text-white font-bold py-2 px-4 rounded">Cancel</button> <button id="btnSaveVotingOptions" class="w-full bg-blue-600 text-white font-bold py-2 px-4 rounded">Save</button> </div> </div> </div>
+         <footer class="text-center w-full mt-12 mb-4 text-gray-500 text-xs">
+            <!-- NEW: Attribution Block (Moved from homeView) -->
+            <div class="text-center text-sm text-gray-400 p-4 bg-gray-800 rounded-lg shadow-xl border border-gray-700 mb-4 mx-auto max-w-sm">
+                <p class="mb-1 text-xs">© 2025 UPS Event | Designed & Developed by <strong class="text-white">Aditya (IoT Developer)</strong></p>
+                <p class="text-xs">✦ Need a website like this? Contact Aditya (IoT Developer) for web development services.</p>
+                <p class="text-xs mt-1 font-semibold text-blue-400">✉ adityagupta11iot@gmail.com</p>
+            </div>
+        <footer class="text-center w-full mt-12 mb-4 text-gray-500 text-xs"> <p class="mb-1 text-xs">© 2025 UPS Event</p> </footer>
+    </div> 
+</body>
+</html>
